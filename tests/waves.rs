@@ -169,3 +169,58 @@ fn many_beads_average_to_mie_scattering() {
         close(sum / want, 1.0, 0.03, "scattered irradiance");
     }
 }
+
+/// Every reflection of a real lens, wave against ray: averaged over a
+/// few fringes the two must agree.  Families whose wavefront folds have to be
+/// refused by `coherent`; if they are not, this fails at the fold.
+#[test]
+fn ghosts_of_a_real_lens_average_to_their_ray_images() {
+    let mut sc = Scene::load(concat!(env!("CARGO_MANIFEST_DIR"), "/scenes/lens_uncoated.json")).unwrap();
+    (sc.sensor.nx, sc.sensor.ny) = (450, 300);
+    let (nx, ny) = (sc.sensor.nx, sc.sensor.ny);
+    let l = sc.lights[0].position;
+    let src = v3(l[0], l[1], l[2]);
+    let fam = discover(&sc, src, 550.0, 500_000, 1e-9);
+    let sp = sc.at(550.0);
+    let lat = Lattice::new(&sc.sensor, 1, [0.5, 0.5]);
+    let o = Options { max_n: 6000, ..Options::default() };
+    let mut waves = 0;
+    for f in fam.iter().filter(|f| f.reflections() == 2).take(16) {
+        let tr = Tracer::new(&sc, &sp, src, &f.seq);
+        let Ok((p, rep)) = coherent(&tr, &f.seeds, &lat, false, &o) else { continue };
+        if rep.fringe < 1.5 * lat.step[0] {
+            continue; // nearly focused: diffraction rightly dominates
+        }
+        waves += 1;
+        let mut im = vec![[0.0; 4]; nx * ny];
+        incoherent(&tr, &f.seeds, 400_000, 3, &mut im);
+        let mut wave = vec![0.0; nx * ny];
+        for (i, v) in wave.iter_mut().enumerate() {
+            let (x, y) = ((i % nx) as i64 - p.i0[0], (i / nx) as i64 - p.i0[1]);
+            if x >= 0 && y >= 0 && x < p.n[0] as i64 && y < p.n[1] as i64 {
+                *v = p.s[y as usize * p.n[0] + x as usize][0] as f64;
+            }
+        }
+        let ray: Vec<f64> = im.iter().map(|v| v[0]).collect();
+        // Averages over squares two fringes wide must agree.
+        let r = (rep.fringe / lat.step[0]).round().max(1.0) as i64;
+        let smooth = |a: &[f64], dx: i64, dy: i64| -> Vec<f64> {
+            (0..nx * ny)
+                .map(|i| {
+                    let (x, y) = ((i % nx) as i64, (i / nx) as i64);
+                    let at = |k: i64| {
+                        let (x, y) = (x + k * dx, y + k * dy);
+                        if x >= 0 && y >= 0 && x < nx as i64 && y < ny as i64 { a[y as usize * nx + x as usize] } else { 0.0 }
+                    };
+                    (-r..=r).map(at).sum::<f64>() / (2 * r + 1) as f64
+                })
+                .collect()
+        };
+        let [a, b] = [&wave, &ray].map(|v| smooth(&smooth(v, 1, 0), 0, 1));
+        let peak = b.iter().fold(0.0f64, |m, &v| m.max(v));
+        let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / peak;
+        println!("{} fringe {r} px  worst {worst:.3}", f.label(&sc));
+        assert!(worst < 0.15, "{}: off by {worst:.2} of the peak", f.label(&sc));
+    }
+    assert!(waves >= 5, "only {waves} families followed as waves");
+}

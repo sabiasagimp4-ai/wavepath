@@ -1,0 +1,15 @@
+#!/bin/sh
+# Turns out/*.wp into the pictures of the README.  Exposure is the only knob:
+# a linear scale, or a stated number of decades in the log views.
+set -e
+cd "$(dirname "$0")/.."
+W=${WAVEPATH:-target/release/wavepath}
+mkdir -p images
+for s in lens_uncoated lens_coated; do
+    $W develop images/$s.png out/$s.wave.wp out/$s.path.wp --exposure 1.5 --camera
+    $W develop images/${s}_log.png out/$s.wave.wp --log 6 --exposure 0.3 --camera
+done
+$W develop images/lens_polarisation.png out/lens_uncoated.path.wp --dolp --camera
+for s in eye_open eye_squint eye_1_pupil_only eye_2_lens eye_3_no_lashes; do
+    $W develop images/$s.png out/$s.wave.wp --log 9 --exposure 1e-3
+done

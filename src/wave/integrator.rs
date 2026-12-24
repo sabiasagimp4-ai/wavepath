@@ -34,6 +34,9 @@ pub struct Options {
     /// Families below this fraction of the strongest one are not followed
     /// individually but light-traced together.
     pub lump: f64,
+    /// Between this fraction and `lump`, families are followed one by one but
+    /// always in the ray limit.
+    pub minor: f64,
     /// Random walks per wavelength for that remainder.
     pub walks: usize,
     /// Never use waves: every family in the ray limit.
@@ -50,7 +53,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            lambdas: 48, oversample: 2, discover: 4_000_000, floor: 1e-9, max_n: 24576, splat: 200_000, lump: 1e-4, walks: 1_000_000,
+            lambdas: 48, oversample: 2, discover: 4_000_000, floor: 1e-9, max_n: 24576, splat: 200_000, lump: 1e-4, minor: 3e-6, walks: 1_000_000,
             geometric: false, nodes: 49, seed: 1, verbose: false, only: None, rank: None,
         }
     }
@@ -295,6 +298,10 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
     let box_n = Bounds { lo: fl.lo, hi: [fl.lo[0] + (n[0] - 1) as f64 * dxi[0], fl.lo[1] + (n[1] - 1) as f64 * dxi[1]] };
     let nd = Nodes::build(tr, &sv, gam, xc, box_n.grow(1.0 + 1e-9, 0.0), o.nodes);
 
+    if !sv.iter().all(|m| nd.covers(xi(m))) {
+        return Err("wavefront folds at the edge");
+    }
+
     // --- diffracting bodies in depth ------------------------------------------
     if chain {
         fl.m = vec![C32::new(1.0, 0.0); n[0] * n[1]];
@@ -421,14 +428,21 @@ pub fn incoherent(tr: &Tracer, seeds: &[P2], n: usize, seed: u64, im: &mut [[f64
         return rep;
     }
     let area = b.size()[0] * b.size()[1];
+    let n = n / 64 * 64;
     let w = area / n as f64;
+    // Randomly shifted Kronecker sequence built on the plastic number: even
+    // coverage of the launch disc, unbiased because of the shift.
+    const R2: P2 = [0.754877666246693, 0.569840290998053];
+    let mut g = Rng::new(seed);
+    let shift = [g.f(), g.f()];
     let parts: Vec<Vec<(usize, [f64; 4])>> = (0..64u64)
         .into_par_iter()
         .map(|c| {
-            let mut g = Rng::new(seed ^ (c << 32));
             let mut v = vec![];
-            for _ in 0..n / 64 {
-                let u = [b.lo[0] + g.f() * b.size()[0], b.lo[1] + g.f() * b.size()[1]];
+            for i in 0..n as u64 / 64 {
+                let i = (i * 64 + c) as f64;
+                let q = [0, 1].map(|a| (shift[a] + i * R2[a]).fract());
+                let u = [b.lo[0] + q[0] * b.size()[0], b.lo[1] + q[1] * b.size()[1]];
                 let Some(m) = tr.trace(u) else { continue };
                 if !tr.open(&m, true) {
                     continue;
@@ -491,9 +505,10 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
         }
         let top = fam[0].power;
         let all = fam.len();
-        fam.retain(|f| f.power > o.lump * top);
+        fam.retain(|f| f.power > o.minor * top);
+        let major = fam.iter().filter(|f| f.power > o.lump * top).count();
         if o.verbose {
-            eprintln!("{all} path families from {} random walks; {} followed one by one", o.discover, fam.len());
+            eprintln!("{all} path families from {} random walks; {major} followed as waves, {} more as rays", o.discover, fam.len() - major);
         }
         let norm = l.candela * l.spectrum.per_lumen() * dl;
         if o.only.is_none() && o.rank.is_none() && all > fam.len() {
@@ -524,6 +539,7 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
             if o.rank.is_some_and(|r| r != fi) {
                 continue;
             }
+            let minor = fi >= major;
             // Weak families need fewer wavelengths for the same absolute noise.
             let wide = f.power > 1e-2 * top;
             let t0 = std::time::Instant::now();
@@ -538,7 +554,7 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
                 let tr = Tracer::new(sc, &sp, source_point(l, &mut g), &f.seq);
                 let c = cmf(nm).map(|v| v * norm * l.spectrum.at(nm) * stride as f64 * LUX);
                 let lat = Lattice::new(s, os, [g.f(), g.f()]);
-                let res = if o.geometric { Err("requested") } else { coherent(&tr, &f.seeds, &lat, wide, o) };
+                let res = if o.geometric || minor { Err("requested") } else { coherent(&tr, &f.seeds, &lat, wide, o) };
                 let rep = match res {
                     Ok((p, rep)) => {
                         let q = 1.0 / (os * os) as f64;
@@ -561,7 +577,7 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
                     }
                     Err(why) => {
                         let mut tmp = vec![[0.0; 4]; s.nx * s.ny];
-                        let mut r = incoherent(&tr, &f.seeds, o.splat, g.next(), &mut tmp);
+                        let mut r = incoherent(&tr, &f.seeds, if minor { o.splat / 32 } else { o.splat }, g.next(), &mut tmp);
                         r.why = why;
                         for (a, b) in im.px.iter_mut().zip(&tmp) {
                             add(a, *b, &c);
@@ -569,7 +585,7 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
                         r
                     }
                 };
-                if o.verbose && first.is_none() && (nm > 540.0 || li + stride >= o.lambdas) {
+                if o.verbose && !minor && first.is_none() && (nm > 540.0 || li + stride >= o.lambdas) {
                     // Independent check: the ray limit must carry the same power.
                     let mut tmp = vec![[0.0; 4]; s.nx * s.ny];
                     let ray = incoherent(&tr, &f.seeds, 40_000, 9, &mut tmp).flux;

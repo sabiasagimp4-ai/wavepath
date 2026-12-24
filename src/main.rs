@@ -47,6 +47,7 @@ fn run() -> Result<(), String> {
                 max_n: num("--max-n", d.max_n as f64)? as usize,
                 discover: num("--discover", d.discover as f64)? as usize,
                 splat: num("--splat", d.splat as f64)? as usize,
+                walks: num("--walks", d.walks as f64)? as usize,
                 floor: num("--floor", d.floor)?,
                 seed: num("--seed", 1.0)? as u64,
                 geometric: flag("--geometric"),

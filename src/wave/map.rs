@@ -322,7 +322,8 @@ impl Nodes {
         nd.fill();
         nd
     }
-    /// No ray exists at some nodes (total reflection, missed sphere).  Give
+    /// No ray was found at some nodes: total reflection, a missed sphere, or
+    /// labels beyond a fold.  `covers` tells whether that matters.  Give
     /// them zero amplitude, and continue positions affinely from the nearest
     /// real node so that they keep moving outwards.
     fn fill(&mut self) {
@@ -355,6 +356,13 @@ impl Nodes {
                 self.v[i * n + CH_P + 2 * c + 1] = self.v[near + CH_P + 2 * c + 1] + d[1];
             }
         }
+    }
+    /// Is the table interpolated from real rays alone at this label?  Next to
+    /// a fold it is not: the amplitude diverges there and no ray lies beyond.
+    pub fn covers(&self, p: P2) -> bool {
+        let (i, _) = Self::weights((p[0] - self.lo[0]) / self.h[0], self.g);
+        let (j, _) = Self::weights((p[1] - self.lo[1]) / self.h[1], self.g);
+        (0..16).all(|q| self.real[(j + q / 4) * self.g + i + q % 4])
     }
     pub(super) fn weights(t: f64, g: usize) -> (usize, [f64; 4]) {
         let i = (t.floor() as i64).clamp(1, g as i64 - 3) as usize;
