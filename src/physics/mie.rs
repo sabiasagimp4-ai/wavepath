@@ -17,8 +17,10 @@ impl Mie {
     pub fn new(x: f64, m: C64) -> Mie {
         let nstop = (x + 4.0 * x.cbrt() + 2.0).ceil().max(3.0) as usize;
         let mx = m * x;
-        let nmx = nstop.max(mx.norm() as usize) + 16;
-        // Logarithmic derivative by downward recurrence.
+        // Logarithmic derivative by downward recurrence.  An error in the start
+        // value dies out only above the turning point n = |mx|, over some
+        // |mx|^(1/3) orders; starting too low leaves a phase error in large spheres.
+        let nmx = nstop.max((mx.norm() + 8.0 * mx.norm().cbrt()) as usize) + 16;
         let mut d = vec![C64::default(); nmx + 1];
         for n in (1..=nmx).rev() {
             let e = n as f64 / mx;

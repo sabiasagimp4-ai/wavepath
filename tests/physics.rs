@@ -104,6 +104,9 @@ fn mie_reference_values() {
     close(m.q_ext, 3.10543, 1e-5);
     let (s1, _) = m.s(-1.0);
     close(4.0 / m.x.powi(2) * s1.norm_sqr(), 2.92534, 1e-5);
+    // Large spheres, against the same series summed in 420-digit arithmetic.
+    close(Mie::new(300.0, c(1.333)).q_ext, 2.0704797519, 1e-9);
+    close(Mie::new(1000.0, c(1.333)).q_ext, 2.0228114332, 1e-9);
     // Optical theorem.
     close(4.0 / m.x.powi(2) * m.s(1.0).0.re, m.q_ext, 1e-9);
     // Rayleigh limit: Q = 8/3 x^4 |(m^2-1)/(m^2+2)|^2, fully polarised at 90 deg.
