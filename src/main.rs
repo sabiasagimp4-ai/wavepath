@@ -5,7 +5,8 @@ use wavepath::{transport::light, transport::path, wave::integrator};
 const USAGE: &str = "usage:
   wavepath wave  scene.json out.wp [--lambdas N] [--oversample N] [--geometric] [--max-n N] [--only-reflections K]
   wavepath path  scene.json out.wp [--spp N] [--with-light]   (leaves out what `light` covers)
-  wavepath light scene.json out.wp [--paths N]   point lights through glass onto matter and smoke
+  wavepath light scene.json out.wp [--paths N] [--waves N] [--samples N] [--lamps] [--geometric]
+                                    through glass onto matter and smoke (--lamps: large lamps as waves too)
   wavepath develop out.png a.wp [b.wp ...] [--exposure E] [--log DECADES] [--camera] [--dolp]
   (--res W,H --size W,H --seed N override the scene's detector)";
 
@@ -65,7 +66,13 @@ fn run() -> Result<(), String> {
         }
         Some("light") if a.len() >= 3 => {
             let sc = load(&a[1])?;
-            light::render(&sc, num("--paths", 1e7)? as usize, num("--seed", 1.0)? as u64).save_raw(&a[2]).map_err(io)
+            let (n, seed) = (num("--paths", 1e7)? as usize, num("--seed", 1.0)? as u64);
+            let im = if flag("--geometric") {
+                light::render(&sc, n, seed)
+            } else {
+                light::render_waves(&sc, n, num("--waves", 350.0)? as usize, num("--samples", 2e5)? as usize, flag("--lamps"), seed, true)
+            };
+            im.save_raw(&a[2]).map_err(io)
         }
         Some("develop") if a.len() >= 3 => {
             let files: Vec<&String> = a[2..].iter().take_while(|x| !x.starts_with("--")).collect();

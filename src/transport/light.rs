@@ -19,6 +19,7 @@ use crate::physics::interface::*;
 use crate::physics::polarization::*;
 use crate::scene::*;
 use crate::spectrum::*;
+use crate::wave::beams;
 use rayon::prelude::*;
 
 /// A pencil of light: position, direction, power as a Stokes vector with the
@@ -30,6 +31,9 @@ struct Beam {
     s: Stokes,
     rf: V3,
     med: usize,
+    /// Share of the launched power left by the branches taken: the same
+    /// number, by the same rule, as the wave windows carry.
+    share: f64,
 }
 impl Beam {
     fn frame(&mut self, x: V3) {
@@ -56,7 +60,9 @@ impl Beam {
         let open = a.cos_t.is_some() && n2.im <= 1e-2;
         let pr = if open { (r / (r + t)).clamp(floor, 1.0 - floor) } else { 1.0 };
         self.frame(s_axis(self.d, n));
-        if g.f() < pr {
+        let had = self.s[0];
+        let pick = g.f() < pr;
+        if pick {
             self.s = Mueller::diag(a.rs, a.rp).ap(self.s);
             self.scale(1.0 / pr);
             self.d = reflect(self.d, n);
@@ -66,11 +72,18 @@ impl Beam {
             self.d = refract(self.d, n, n1 / n2.re, a.cos_t.unwrap());
             self.med = m2;
         }
+        if had > 0.0 {
+            self.share *= self.s[0] / had * if pick { pr } else { 1.0 - pr };
+        }
         true
     }
     fn polarizer(&mut self, ax: V3) {
         self.frame((ax - self.d * ax.dot(self.d)).unit());
+        let had = self.s[0];
         self.s = Mueller::diag(1.0.into(), 0.0.into()).ap(self.s);
+        if had > 0.0 {
+            self.share *= self.s[0] / had;
+        }
     }
     /// Loss per mm by absorption and scattering together.
     fn loss(&self, sp: &Spectral) -> f64 {
@@ -163,13 +176,147 @@ fn join(sc: &Scene, sp: &Spectral, p: V3, med: usize, g: &mut Rng, rad: impl Fn(
     if nearest(sc, p, d, false).is_some_and(|h| h.1.t < r) {
         return None;
     }
-    let mut b = Beam { p: p + w, d, s, rf, med };
+    let mut b = Beam { p: p + w, d, s, rf, med, share: 0.0 };
     b.scale(d.z / (r * r) * PI * a.front_radius.powi(2) * (-b.loss(sp) * r).exp());
     b.arrive(sc, sp, g)
 }
 
-/// `n`: number of light paths per point light, and for all emitters together.
+/// Every light path as rays.  `n`: number of light paths per point light, and
+/// for all emitters together.
 pub fn render(sc: &Scene, n: usize, seed: u64) -> Image {
+    rays(sc, n, seed, None)
+}
+
+/// The same light, but whatever specular bodies throw on matter arrives as a
+/// wave.  `waves`: source points (each with its own wavelength) per point
+/// light; `samples`: points on matter for each.  `lamps`: treat emitters the
+/// same way, point by point.  Not the default because it is slow and seldom
+/// matters: a lamp seen under a wider angle than the fringes washes them out.
+pub fn render_waves(sc: &Scene, n: usize, waves: usize, samples: usize, lamps: bool, seed: u64, verbose: bool) -> Image {
+    let mut im = rays(sc, n, seed, Some((beams::FLOOR, lamps)));
+    let mut g = Rng::new(seed ^ 0xbea35);
+    let s = &sc.sensor;
+    let k = LUX * (LMAX - LMIN) / waves as f64 * (s.nx * s.ny) as f64 / (s.width * s.height);
+    let mut run = |source: &mut dyn FnMut(&Spectral, &mut Rng) -> (V3, Vec<(V3, f64)>, Box<dyn Fn(V3) -> f64 + Sync>)| {
+        let mut cut = None;
+        for q in 0..waves {
+            let sp = sc.at(LMIN + (q as f64 + g.f()) * (LMAX - LMIN) / waves as f64);
+            let (src, cones, weigh) = source(&sp, &mut g);
+            // One spacing does for all points of a lamp; it goes as lambda^1/2.
+            if cut.is_none() {
+                cut = beams::plan(sc, &sp, src, &cones, &*weigh, &mut g).map(|c| beams::Cut { step: c.step / sp.nm.sqrt(), ..c });
+            }
+            let Some(mut c) = cut.and_then(|c| c.from(sc, src, &cones, &*weigh, &mut g)) else { continue };
+            c.step *= sp.nm.sqrt();
+            let sheet = beams::Sheet::new(beams::throw(sc, &sp, src, &cones, c, &*weigh, &mut g), sc, &sp, samples);
+            let lit = sheet.sample(sc, g.next());
+            if verbose && q == 0 {
+                eprintln!("{} windows, {:.3} mm apart at {:.0} mm; {} points on matter", sheet.w.len(), c.step, c.radius, lit.len());
+            }
+            let seed = g.next();
+            let c = cmf(sp.nm);
+            let hits: Vec<(usize, Stokes)> = lit
+                .par_chunks(512)
+                .enumerate()
+                .flat_map_iter(|(i, lit)| {
+                    let mut g = Rng::new(seed ^ ((i as u64) << 24));
+                    let mut out = vec![];
+                    let mut put = |v: Option<(P2, Stokes)>| {
+                        if let Some((i, st)) = v.and_then(|(x, st)| Some((pixel(s, x)?, st))) {
+                            out.push((i, st));
+                        }
+                    };
+                    for l in lit {
+                        let mut b = Beam { p: l.p, d: -l.n, s: [l.power, 0., 0., 0.], rf: l.n.perp(), med: l.med, share: 0.0 };
+                        let Material::Lambert(rho) = &sc.objects[l.obj].material else { continue };
+                        matte(sc, &sp, &mut b, l.n, rho.at(sp.nm), &mut g, &mut put);
+                        trace(sc, &sp, b, l.power, Been { spec: true, free: true, ..Been::default() }, None, &mut g, &mut put);
+                    }
+                    out
+                })
+                .collect();
+            for (i, st) in hits {
+                im.add(i, st.map(|v| v * k), &c);
+            }
+        }
+    };
+    let cones = |c: V3, through| Aimer::new(sc, c, through, false).cones;
+    for l in &sc.lights {
+        let c = v3(l.position[0], l.position[1], l.position[2]);
+        let lum = l.candela * l.spectrum.per_lumen();
+        run(&mut |sp, g| {
+            let p = if l.radius > 0.0 { c + v3(g.normal(), g.normal(), g.normal()).unit() * (l.radius * g.f().cbrt()) } else { c };
+            let i = lum * l.spectrum.at(sp.nm);
+            (p, cones(p, l.through), Box::new(move |_| i))
+        });
+    }
+    let all = Lamps::new(sc);
+    if lamps && all.any() && !sc.optics.is_empty() {
+        run(&mut |sp, g| {
+            let (p, side, i) = all.point(sp, g);
+            (p, cones(p, None), Box::new(move |d| i * side.cos(d)))
+        });
+    }
+    im
+}
+
+/// Which way a point of a lamp shines.
+#[derive(Clone, Copy)]
+enum Side {
+    One(V3),
+    Both(V3),
+}
+impl Side {
+    fn cos(self, d: V3) -> f64 {
+        match self {
+            Side::One(n) => d.dot(n).max(0.0),
+            Side::Both(n) => d.dot(n).abs(),
+        }
+    }
+}
+/// Emitters: shape, spectrum, radiance scale, area, luminance.
+struct Lamps<'a>(Vec<(&'a Shape, &'a Spectrum, f64, f64, f64)>);
+impl<'a> Lamps<'a> {
+    fn new(sc: &'a Scene) -> Self {
+        let of = |o: &'a Object| {
+            let Material::Emitter(e, l) = &o.material else { return None };
+            let area = match &o.shape {
+                Shape::Sphere { r, .. } => 4.0 * PI * r * r,
+                Shape::Patch { u, v, tri: false, .. } => u.cross(*v).len(),
+                _ => return None,
+            };
+            Some((&o.shape, e, l * 1e-6 * e.per_lumen(), area, *l))
+        };
+        Lamps(sc.objects.iter().filter_map(of).collect())
+    }
+    fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+    /// A point picked by power, and its intensity (per unit cosine) over the
+    /// probability of picking it.
+    fn point(&self, sp: &Spectral, g: &mut Rng) -> (V3, Side, f64) {
+        let total: f64 = self.0.iter().map(|l| l.3 * l.4).sum();
+        let mut u = g.f() * total;
+        let l = self.0.iter().find(|l| { u -= l.3 * l.4; u <= 0.0 }).unwrap_or(&self.0[0]);
+        let (p, side) = match l.0 {
+            Shape::Sphere { c, r } => {
+                let n = v3(g.normal(), g.normal(), g.normal()).unit();
+                (*c + n * (r + 1e-7), Side::One(n))
+            }
+            Shape::Patch { o, u, v, .. } => (*o + *u * g.f() + *v * g.f(), Side::Both(u.cross(*v).unit())),
+            _ => unreachable!(),
+        };
+        (p, side, l.2 * l.1.at(sp.nm) * total / l.4)
+    }
+}
+
+fn pixel(s: &Sensor, x: P2) -> Option<usize> {
+    let i = ((x[0] - s.center[0]) / s.width + 0.5) * s.nx as f64;
+    let j = ((x[1] - s.center[1]) / s.height + 0.5) * s.ny as f64;
+    (i >= 0.0 && j >= 0.0 && i < s.nx as f64 && j < s.ny as f64).then(|| j as usize * s.nx + i as usize)
+}
+
+fn rays(sc: &Scene, n: usize, seed: u64, waves: Option<(f64, bool)>) -> Image {
     const NL: usize = 175;
     let sps: Vec<Spectral> =
         (0..NL).map(|i| sc.at(LMIN + (i as f64 + 0.5) * (LMAX - LMIN) / NL as f64)).collect();
@@ -188,14 +335,12 @@ pub fn render(sc: &Scene, n: usize, seed: u64) -> Image {
                     let sp = &sps[(q + part) % NL];
                     let Some((p, d, w)) = shoot(sp, &mut g) else { continue };
                     let mut put = |v: Option<(P2, Stokes)>| {
-                        let Some((x, st)) = v else { return };
-                        let i = ((x[0] - s.center[0]) / s.width + 0.5) * s.nx as f64;
-                        let j = ((x[1] - s.center[1]) / s.height + 0.5) * s.ny as f64;
-                        if i >= 0.0 && j >= 0.0 && i < s.nx as f64 && j < s.ny as f64 {
-                            add(&mut im.px[j as usize * s.nx + i as usize], st.map(|v| v * k), &cmf(sp.nm));
+                        if let Some((i, st)) = v.and_then(|(x, st)| Some((pixel(s, x)?, st))) {
+                            add(&mut im.px[i], st.map(|v| v * k), &cmf(sp.nm));
                         }
                     };
-                    trace(sc, sp, p, d, w, point, &mut g, &mut put);
+                    let b = Beam { p, d, s: [w, 0., 0., 0.], rf: d.perp(), med: sc.ambient, share: 1.0 };
+                    trace(sc, sp, b, w, Been { point, ..Been::default() }, waves.filter(|w| point || w.1).map(|w| w.0), &mut g, &mut put);
                 }
                 im
             })
@@ -220,46 +365,47 @@ pub fn render(sc: &Scene, n: usize, seed: u64) -> Image {
         };
         im.merge(&run(li as u64, &shoot, true), 1.0);
     }
-    // Emitters: (shape, spectrum, radiance scale, area), picked by power.
-    let lamps: Vec<_> = sc
-        .objects
-        .iter()
-        .filter_map(|o| match (&o.material, &o.shape) {
-            (Material::Emitter(e, l), Shape::Sphere { r, .. }) => Some((&o.shape, e, l * 1e-6 * e.per_lumen(), 4.0 * PI * r * r, *l)),
-            (Material::Emitter(e, l), Shape::Patch { u, v, tri: false, .. }) => Some((&o.shape, e, l * 1e-6 * e.per_lumen(), u.cross(*v).len(), *l)),
-            _ => None,
-        })
-        .collect();
-    if !lamps.is_empty() && !sc.optics.is_empty() {
-        let total: f64 = lamps.iter().map(|l| l.3 * l.4).sum();
+    let lamps = Lamps::new(sc);
+    if lamps.any() && !sc.optics.is_empty() {
         let shoot = |sp: &Spectral, g: &mut Rng| {
-            let mut u = g.f() * total;
-            let l = lamps.iter().find(|l| { u -= l.3 * l.4; u <= 0.0 }).unwrap_or(&lamps[0]);
-            let (p, n) = match l.0 {
-                Shape::Sphere { c, r } => {
-                    let n = v3(g.normal(), g.normal(), g.normal()).unit();
-                    (*c + n * (r + 1e-7), Some(n))
-                }
-                Shape::Patch { o, u, v, .. } => (*o + *u * g.f() + *v * g.f(), None),
-                _ => return None,
-            };
+            let (p, side, i) = lamps.point(sp, g);
             let (d, pdf) = Aimer::new(sc, p, None, false).sample(g);
-            let cos = match (n, l.0) {
-                (Some(n), _) => d.dot(n), // the inside of a lamp is not seen
-                (None, Shape::Patch { u, v, .. }) => d.dot(u.cross(*v).unit()).abs(), // shines both ways
-                _ => 0.0,
-            };
-            (cos > 0.0).then(|| (p + d * 1e-7, d, l.2 * l.1.at(sp.nm) * cos * l.3 / (l.3 * l.4 / total) / pdf))
+            let cos = side.cos(d);
+            (cos > 0.0).then(|| (p + d * 1e-7, d, i * cos / pdf))
         };
         im.merge(&run(1 << 10, &shoot, false), 1.0);
     }
     im
 }
 
+/// Diffuse reflection at b.p: a share to the camera, then on in a new direction.
+fn matte(sc: &Scene, sp: &Spectral, b: &mut Beam, n: V3, rho: f64, g: &mut Rng, put: &mut impl FnMut(Option<(P2, Stokes)>)) {
+    b.s = [b.s[0] * rho, 0., 0., 0.];
+    put(join(sc, sp, b.p + n * 1e-7, b.med, g, |dl| {
+        let c = dl.dot(n);
+        (c > 0.0).then(|| ([b.s[0] * c / PI, 0., 0., 0.], dl.perp()))
+    }));
+    let [x, y] = g.disk();
+    let a = n.perp();
+    b.d = (a * x + n.cross(a) * y + n * (1.0 - x * x - y * y).max(0.0).sqrt()).unit();
+    b.rf = b.d.perp();
+}
+
+/// What a light path has met so far.
+#[derive(Clone, Copy, Default)]
+struct Been {
+    /// It started from a point light.
+    point: bool,
+    /// Specular matter outside lens stacks; any diffuse or scattering matter.
+    spec: bool,
+    free: bool,
+}
+
+/// `waves`: leave out what the wave windows with this floor bring to matter.
 #[allow(clippy::too_many_arguments)]
-fn trace(sc: &Scene, sp: &Spectral, p: V3, d: V3, start: f64, point: bool, g: &mut Rng, put: &mut impl FnMut(Option<(P2, Stokes)>)) {
-    let mut b = Beam { p, d, s: [start, 0., 0., 0.], rf: d.perp(), med: sc.ambient };
-    let (mut spec, mut free) = (false, false);
+fn trace(sc: &Scene, sp: &Spectral, mut b: Beam, start: f64, been: Been, waves: Option<f64>, g: &mut Rng, put: &mut impl FnMut(Option<(P2, Stokes)>)) {
+    let Been { point, mut spec, mut free } = been;
+    let (mut rays_only, mut events) = (false, 0);
     for depth in 0..100 {
         let hit = nearest(sc, b.p, b.d, false);
         let len = hit.as_ref().map_or(f64::INFINITY, |h| h.1.t);
@@ -314,12 +460,18 @@ fn trace(sc: &Scene, sp: &Spectral, p: V3, d: V3, start: f64, point: bool, g: &m
                     return;
                 }
                 spec |= !sc.objects[i].stacked;
+                // Shapes without a curvature here are beyond the wave windows.
+                rays_only |= sc.objects[i].stacked || sc.objects[i].shape.curvature(h.n).is_none();
+                events += 1;
             }
             Material::Polarizer(ax) => {
                 b.polarizer(*ax);
                 spec |= !sc.objects[i].stacked;
+                rays_only |= sc.objects[i].stacked;
+                events += 1;
             }
             Material::Screen(s) => {
+                rays_only = true;
                 if s.clearance([h.p.x, h.p.y]) < 0.0 {
                     return;
                 }
@@ -328,17 +480,12 @@ fn trace(sc: &Scene, sp: &Spectral, p: V3, d: V3, start: f64, point: bool, g: &m
                 if !(spec || free) {
                     return;
                 }
+                if waves.is_some_and(|f| !free && !rays_only && events <= beams::MAX_EVENTS && b.share >= f) {
+                    return; // arrives as a wave
+                }
                 free = true;
                 let n = if b.d.dot(h.n) < 0.0 { h.n } else { -h.n };
-                b.s = [b.s[0] * rho.at(sp.nm), 0., 0., 0.];
-                put(join(sc, sp, b.p + n * 1e-7, b.med, g, |dl| {
-                    let c = dl.dot(n);
-                    (c > 0.0).then(|| ([b.s[0] * c / PI, 0., 0., 0.], dl.perp()))
-                }));
-                let [x, y] = g.disk();
-                let a = n.perp();
-                b.d = (a * x + n.cross(a) * y + n * (1.0 - x * x - y * y).max(0.0).sqrt()).unit();
-                b.rf = b.d.perp();
+                matte(sc, sp, &mut b, n, rho.at(sp.nm), g, put);
             }
             _ => return,
         }

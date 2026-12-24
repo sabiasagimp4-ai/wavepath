@@ -224,3 +224,100 @@ fn ghosts_of_a_real_lens_average_to_their_ray_images() {
     }
     assert!(waves >= 5, "only {waves} families followed as waves");
 }
+
+/// The rainbow of a water ball is a caustic with an exact solution.  Every
+/// fringe must be in place: the wide ones of the fold, and the fine ones where
+/// light reflected by the front meets light that went through.  What error is
+/// left must shrink as the ball grows.
+#[test]
+fn rainbow_of_a_drop_agrees_with_mie_theory() {
+    // How the windows happen to lie matters, so average over six layouts.
+    let mean = |r: f64| {
+        let v: Vec<_> = (1..=6).map(|q| rainbow(r, q)).collect();
+        let m = [0, 1].map(|w| (v.iter().map(|a| a[w].0).sum::<f64>() / 6.0, v.iter().map(|a| a[w].1).sum::<f64>() / 6.0));
+        println!("r {r}: fold, ripple (rms error, mean ratio) {m:.3?}");
+        m
+    };
+    let (small, large) = (mean(0.5), mean(2.0));
+    for (w, tol) in [(0, 0.08), (1, 0.13)] {
+        assert!(large[w].0 < tol && (large[w].1 - 1.0).abs() < 0.06);
+        assert!(large[w].0 < 0.65 * small[w].0);
+    }
+}
+/// Rms error and mean ratio over the fold and over the fine ripple beside it.
+fn rainbow(r: f64, seed: u64) -> [(f64, f64); 2] {
+    use wavepath::physics::mie::Mie;
+    use wavepath::wave::beams::*;
+    let (n, away, far) = (1.333, 1e6 * r, 2e6 * r * r);
+    let mid = 141f64.to_radians();
+    let (to, side) = (v3(mid.sin(), 0., mid.cos()), v3(mid.cos(), 0., -mid.sin()));
+    let half = 0.6 * far;
+    let (o, u) = (to * far - side * half - v3(0., half, 0.), side * (2.0 * half));
+    let sc = Scene::parse(&format!(
+        r#"{{"media":{{"air":{{"n":{{"constant":1}}}},"water":{{"n":{{"constant":{n}}}}}}},"ambient":"air","elements":[
+        {{"sphere":{{"c":[0,0,0],"r":{r},"inside":"water","outside":"air","material":{{"interface":[]}}}}}},
+        {{"quad":{{"o":[{},{},{}],"u":[{},0,{}],"v":[0,{},0],"material":{{"lambert":{{"constant":1}}}}}}}}],
+        "sensor":{{"z":100,"width":1,"height":1,"nx":1,"ny":1,"medium":"air"}},"aim":{{"front_z":0,"front_radius":1,"back_z":0,"back_radius":1}}}}"#,
+        o.x, o.y, o.z, u.x, u.z, 2.0 * half
+    ))
+    .unwrap();
+    let sp = sc.at(550.0);
+    let src = v3(0., 0., -away);
+    let cones = [(v3(0., 0., 1.), (1.0 - (r / away).powi(2)).sqrt())];
+    let mut g = Rng::new(seed);
+    let cut = plan(&sc, &sp, src, &cones, &|_| 1.0, &mut g).unwrap();
+    let w = throw(&sc, &sp, src, &cones, Cut { floor: 1e-5, ..cut }, &|_| 1.0, &mut g);
+    let sheet = Sheet::new(w, &sc, &sp, 1000);
+    let mie = Mie::new(sp.k * r, n.into());
+    // Scattering angles in degrees; the ripple gets finer as 1/r.
+    let many = (500.0 * r) as usize;
+    [("fold", 135.3, 11.7), ("ripple", 142.7, 0.6)].map(|(_, from, range)| {
+        let (mut d, mut e, mut a, mut b) = (0.0, 0.0, 0.0, 0.0);
+        for i in 0..many {
+            let p = to * far + side * ((from + range * i as f64 / many as f64 - 141.0f64).to_radians().tan() * far);
+            let l = p.len();
+            let (s1, s2) = mie.s(p.z / l);
+            let exact = 0.5 * (s1.norm_sqr() + s2.norm_sqr()) / (sp.k * away * l).powi(2) * (far / l);
+            let got = sheet.at(p, -to, 1).0;
+            d += (got - exact).powi(2);
+            e += exact * exact;
+            a += got;
+            b += exact;
+        }
+        ((d / e).sqrt(), a / b)
+    })
+}
+
+/// Averaged over many fringes, the waves behind a ball lens carry the light to
+/// the places where rays carry it.
+#[test]
+fn caustic_waves_average_to_rays() {
+    use wavepath::wave::beams::*;
+    let sc = Scene::parse(
+        r#"{"media":{"air":{"n":{"constant":1}},"glass":{"n":{"constant":1.5}}},"ambient":"air","elements":[
+        {"quad":{"o":[-90,-90,-60],"u":[180,0,0],"v":[0,180,0],"material":{"lambert":{"constant":0.5}}}},
+        {"sphere":{"c":[-52,0,-15],"r":12,"inside":"glass","outside":"air","material":{"interface":[]}}}],
+        "sensor":{"z":100,"width":1,"height":1,"nx":1,"ny":1,"medium":"air"},"aim":{"front_z":0,"front_radius":1,"back_z":0,"back_radius":1}}"#,
+    )
+    .unwrap();
+    let sp = sc.at(550.0);
+    let src = v3(-75., 0., 25.);
+    let (c, r) = sc.optics[0];
+    let w = c - src;
+    let cones = [(w.unit(), (1.0 - (r / w.len()).powi(2)).sqrt())];
+    let mut g = Rng::new(3);
+    let cut = plan(&sc, &sp, src, &cones, &|_| 1.0, &mut g).unwrap();
+    let sheet = Sheet::new(throw(&sc, &sp, src, &cones, cut, &|_| 1.0, &mut g), &sc, &sp, 60_000);
+    // Bins of 10 mm along the wall.
+    let bin = |p: V3| ((p.x + 90.0) / 10.0) as usize;
+    let (mut a, mut b) = ([0.0; 18], [0.0; 18]);
+    sheet.rays().for_each(|(p, _, e)| a[bin(p)] += e);
+    sheet.sample(&sc, 5).iter().for_each(|l| b[bin(l.p)] += l.power);
+    let (ta, tb) = (a.iter().sum::<f64>(), b.iter().sum::<f64>());
+    println!("waves / rays {:.4}", tb / ta);
+    assert!((tb / ta - 1.0).abs() < 0.03);
+    for i in 0..18 {
+        println!("{:5} {:.3e} {:.3e}", i as f64 * 10.0 - 85.0, a[i], b[i]);
+        assert!((a[i] - b[i]).abs() < 0.02 * ta);
+    }
+}

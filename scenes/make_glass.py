@@ -64,6 +64,24 @@ def prism_beam():
     return s
 
 
+def drop(lamp=0.0):
+    """A thin white beam through a hole in the wall meets one water drop.
+    `lamp`: radius of the lamp, 1100 mm from the drop."""
+    s = camera(1000.0, 4.0)
+    s["media"]["water"] = WATER
+    wall, z, r = -1000.0, -800.0, 0.25
+    s["elements"] += [
+        {"sphere": {"c": [0, 0, z], "r": r, "inside": "water", "outside": "air", "material": {"interface": []}}},
+        # what passes the drop is caught by a black disc before the camera
+        {"disc": {"c": [0, 0, z + 20], "n": [0, 0, 1], "r1": 6.0, "above": "air", "below": "air", "material": "absorber"}},
+        {"disc": {"c": [0, 0, wall], "n": [0, 0, 1], "r0": 2.0, "r1": 900.0, "above": "air", "below": "air", "material": grey(0.8)}},
+        {"sphere": {"c": [0, 0, -400], "r": 2500, "inside": "air", "outside": "air", "material": "absorber"}},
+    ]
+    s["lights"] = [{"position": [0, 0, -1900], "candela": 1e6, "spectrum": {"blackbody": 5500.0}, "radius": lamp, "through": [[0, 0, z], r]}]
+    s["aim"]["front_radius"] = 11.0
+    return s
+
+
 def table():
     s = camera(690.0, 3.0, center=(0, 7.0))
     s["media"].update(bk7=BK7, sf11=SF11, water=WATER, soap=WATER)
@@ -102,6 +120,8 @@ def table():
 
 here = os.path.dirname(os.path.abspath(__file__))
 if __name__ == "__main__":
-    for name, s in {"glass_prism": prism_beam(), "glass_table": table()}.items():
+    for name, s in {"glass_prism": prism_beam(), "glass_table": table(), "drop_rainbow": drop(),
+                    # as wide as the sun looks: 0.53 degrees
+                    "drop_rainbow_sun": drop(5.09)}.items():
         with open(os.path.join(here, name + ".json"), "w") as f:
             json.dump(s, f, indent=1)

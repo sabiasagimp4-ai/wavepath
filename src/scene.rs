@@ -107,7 +107,9 @@ impl Shape {
             Shape::Sphere { c, r } => {
                 let q = o - *c;
                 let b = q.dot(d);
-                let h = b * b - q.dot(q) + r * r;
+                // Distance of the line from c first: exact for far origins too.
+                let m = q - d * b;
+                let h = r * r - m.dot(m);
                 if h < 0.0 {
                     return None;
                 }
@@ -180,6 +182,18 @@ impl Shape {
                 best.is_finite().then(|| Hit { t: best, p: o + d * best, n })
             }
         }
+    }
+    /// Curvature where the normal is `n`: the surface leaves its tangent plane
+    /// by n/2 k(x, x) at tangential distance x.  None: not known.
+    pub fn curvature(&self, n: V3) -> Option<impl Fn(V3, V3) -> f64> {
+        // Everything here curves about at most two directions.
+        let (k, axis) = match self {
+            Shape::Sphere { r, .. } => (-1.0 / r, None),
+            Shape::Tube { a, r, .. } => (-1.0 / r, Some(n.cross(*a))),
+            Shape::Patch { .. } | Shape::Disc { .. } | Shape::Annulus { .. } => (0.0, None),
+            Shape::Conic { .. } | Shape::Fibers(_) => return None,
+        };
+        Some(move |x: V3, y: V3| k * axis.map_or(x.dot(y), |b| x.dot(b) * y.dot(b)))
     }
     /// Enclosing ball.
     pub fn bound(&self) -> (V3, f64) {
