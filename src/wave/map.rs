@@ -13,6 +13,7 @@ use crate::math::*;
 use crate::scene::*;
 use crate::transport::carrier::*;
 use crate::transport::families::*;
+use rayon::prelude::*;
 
 /// One traced member of a family.
 #[derive(Clone, Debug)]
@@ -30,21 +31,23 @@ impl Member {
     pub fn dir(&self, n: f64) -> P2 {
         [self.end.d.x * n, self.end.d.y * n]
     }
-    /// Jones matrix (rows: detector x,y; columns: input states), obtained by
-    /// rotating the ray onto the detector normal.
     pub fn jones(&self) -> [[C64; 2]; 2] {
-        let d = self.end.d;
-        let e = |i: usize| {
-            // Minimal rotation taking d to z.
-            let v = self.end.e[i];
-            let vz = v.z;
-            let w = 1.0 / (1.0 + d.z);
-            let dv = v.x * d.x + v.y * d.y;
-            [v.x - d.x * vz - d.x * w * dv, v.y - d.y * vz - d.y * w * dv]
-        };
-        let (a, b) = (e(0), e(1));
-        [[a[0], b[0]], [a[1], b[1]]]
+        jones(&self.end)
     }
+}
+/// Jones matrix (rows: detector x,y; columns: input states), obtained by
+/// rotating the ray onto the detector normal.
+pub fn jones(c: &Carrier) -> [[C64; 2]; 2] {
+    let d = c.d;
+    let e = |i: usize| {
+        // Minimal rotation taking d to z.
+        let v = c.e[i];
+        let w = 1.0 / (1.0 + d.z);
+        let dv = v.x * d.x + v.y * d.y;
+        [v.x - d.x * v.z - d.x * w * dv, v.y - d.y * v.z - d.y * w * dv]
+    };
+    let (a, b) = (e(0), e(1));
+    [[a[0], b[0]], [a[1], b[1]]]
 }
 
 pub struct Tracer<'a> {
@@ -129,13 +132,6 @@ impl<'a> Tracer<'a> {
         Some((later, diff(&|r| r.1), diff(&|r| r.2)))
     }
 }
-pub fn in_capsule(s: &(V3, V3, f64), p: P2) -> bool {
-    let (ax, ay, bx, by) = (s.0.x, s.0.y, s.1.x - s.0.x, s.1.y - s.0.y);
-    let (px, py) = (p[0] - ax, p[1] - ay);
-    let t = ((px * bx + py * by) / (bx * bx + by * by).max(1e-30)).clamp(0.0, 1.0);
-    (px - t * bx).hypot(py - t * by) < s.2
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
     pub lo: P2,
@@ -171,20 +167,18 @@ impl Bounds {
 pub fn survivors(tr: &Tracer, seeds: &[P2], n: usize, hair: bool) -> (Vec<Member>, Bounds) {
     let mut b = Bounds::of(seeds.iter().copied());
     let r = tr.sc.aim.front_radius;
-    let mut v = vec![];
+    let mut v: Vec<Member> = vec![];
     for round in 0..6 {
         let bx = b.grow(1.15, if round < 3 { 0.03 * r } else { 0.0 });
-        let m = (n as f64).sqrt() as usize;
-        v.clear();
-        for i in 0..m * m {
-            let f = [(i % m) as f64 + 0.5, (i / m) as f64 + 0.5];
-            let u = [0, 1].map(|a| bx.lo[a] + (bx.hi[a] - bx.lo[a]) * f[a] / m as f64);
-            if let Some(q) = tr.trace(u) {
-                if tr.open(&q, hair) {
-                    v.push(q);
-                }
-            }
-        }
+        let m = (if round < 5 { 0.25 * n as f64 } else { n as f64 }).sqrt() as usize;
+        v = (0..m * m)
+            .into_par_iter()
+            .filter_map(|i| {
+                let f = [(i % m) as f64 + 0.5, (i / m) as f64 + 0.5];
+                let u = [0, 1].map(|a| bx.lo[a] + (bx.hi[a] - bx.lo[a]) * f[a] / m as f64);
+                tr.trace(u).filter(|q| tr.open(q, hair))
+            })
+            .collect();
         if v.is_empty() {
             break;
         }
@@ -213,6 +207,30 @@ pub fn affine(p: &[P2], q: &[P2]) -> (P2, P2, M2) {
     (mp, mq, M2(c).mul(M2(s).inv()))
 }
 
+/// Is xi(u) one-to-one over the members?  A fold (caustic of the label map)
+/// shows as a change of sign of its Jacobian.
+pub fn folded(tr: &Tracer, sv: &[Member], gam: M2) -> bool {
+    let h = 1e-4;
+    let xi = |x: f64, y: f64| {
+        tr.trace([x, y]).map(|m| {
+            let (g, d) = (gam.ap(m.xg()), m.dir(tr.n_det));
+            [d[0] - g[0], d[1] - g[1]]
+        })
+    };
+    let neg = sv
+        .par_iter()
+        .step_by(2)
+        .filter_map(|m| {
+            let [x, y] = m.u;
+            let (a, b, c, d) = (xi(x + h, y)?, xi(x - h, y)?, xi(x, y + h)?, xi(x, y - h)?);
+            Some(M2([[a[0] - b[0], c[0] - d[0]], [a[1] - b[1], c[1] - d[1]]]).det() < 0.0)
+        })
+        .filter(|&n| n)
+        .count();
+    let n = sv.len().div_ceil(2);
+    neg.min(n - neg) * 500 > n
+}
+
 // ---------------------------------------------------------- node lattice
 
 /// Smooth quantities of a family tabulated on a uniform lattice in xi.
@@ -223,7 +241,8 @@ pub struct Nodes {
     pub h: P2,
     pub nch: usize,
     pub v: Vec<f64>,
-    pub filled: usize,
+    /// Nodes where a real ray was found (the rest are extrapolated).
+    pub real: Vec<bool>,
 }
 pub const CH_J: usize = 2;
 pub const CH_P: usize = 10;
@@ -231,7 +250,6 @@ pub const CH_P: usize = 10;
 impl Nodes {
     /// Solve xi(u) = target at every node by Newton iteration on real rays.
     pub fn build(tr: &Tracer, start: &[Member], gam: M2, xc: P2, b: Bounds, g: usize) -> Nodes {
-        use rayon::prelude::*;
         let n = tr.n_det;
         let xi_of = |m: &Member| {
             let (d, x) = (m.dir(n), m.xg());
@@ -299,56 +317,44 @@ impl Nodes {
                 }
             }
         });
-        let mut nd = Nodes { g, lo: b.lo, h, nch, v, filled: 0 };
+        let real = v.iter().step_by(nch).map(|x| !x.is_nan()).collect();
+        let mut nd = Nodes { g, lo: b.lo, h, nch, v, real };
         nd.fill();
         nd
     }
-    /// No ray exists at some nodes (total reflection, missed sphere).  Extend
-    /// the smooth channels there by quadratic extrapolation, amplitude zero.
+    /// No ray exists at some nodes (total reflection, missed sphere).  Give
+    /// them zero amplitude, and continue positions affinely from the nearest
+    /// real node so that they keep moving outwards.
     fn fill(&mut self) {
-        let (g, n) = (self.g as i64, self.nch);
-        for _ in 0..self.g {
-            let mut add = vec![];
-            for i in 0..g * g {
-                if !self.v[i as usize * n].is_nan() {
-                    continue;
-                }
-                let (x, y) = (i % g, i / g);
-                let mut acc = vec![0.0; n];
-                let mut cnt = 0.0;
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let at = |s: i64| {
-                        let (a, b) = (x + s * dx, y + s * dy);
-                        (a >= 0 && b >= 0 && a < g && b < g).then_some(((b * g + a) as usize) * n)
-                    };
-                    if let (Some(a), Some(b), Some(c)) = (at(1), at(2), at(3)) {
-                        if [a, b, c].iter().all(|&q| !self.v[q].is_nan()) {
-                            for q in 0..n {
-                                acc[q] += 3.0 * (self.v[a + q] - self.v[b + q]) + self.v[c + q];
-                            }
-                            cnt += 1.0;
-                        }
-                    }
-                }
-                if cnt > 0.0 {
-                    acc.iter_mut().for_each(|a| *a /= cnt);
-                    acc[CH_J..CH_P].fill(0.0);
-                    add.push((i as usize * n, acc));
-                }
-            }
-            if add.is_empty() {
-                break;
-            }
-            self.filled += add.len();
-            for (i, a) in add {
-                self.v[i..i + n].copy_from_slice(&a);
+        let (g, n) = (self.g, self.nch);
+        let real: Vec<usize> = (0..g * g).filter(|&i| self.real[i]).collect();
+        if real.is_empty() {
+            self.v.fill(0.0);
+            return;
+        }
+        let xy = |i: usize| [(i % g) as f64 * self.h[0], (i / g) as f64 * self.h[1]];
+        let pts: Vec<P2> = real.iter().map(|&i| xy(i)).collect();
+        let slopes: Vec<M2> = (CH_P..n)
+            .step_by(2)
+            .map(|c| affine(&pts, &real.iter().map(|&i| [self.v[i * n + c], self.v[i * n + c + 1]]).collect::<Vec<_>>()).2)
+            .collect();
+        let mid = Bounds::of(pts.iter().copied()).mid();
+        for i in (0..g * g).filter(|&i| !self.real[i]).collect::<Vec<_>>() {
+            let p = xy(i);
+            let dist = |q: &P2| (q[0] - p[0]).hypot(q[1] - p[1]);
+            let k = (0..pts.len()).min_by(|&a, &b| dist(&pts[a]).total_cmp(&dist(&pts[b]))).unwrap();
+            let (q, near) = (pts[k], real[k] * n);
+            let e = [p[0] - q[0], p[1] - q[1]];
+            let out = (q[0] - mid[0]).hypot(q[1] - mid[1]).max(1e-300);
+            self.v[i * n] = self.v[near];
+            self.v[i * n + 1] = self.v[near + 1] * (1.0 + e[0].hypot(e[1]) / out);
+            self.v[i * n + CH_J..i * n + CH_P].fill(0.0);
+            for (c, m) in slopes.iter().enumerate() {
+                let d = m.ap(e);
+                self.v[i * n + CH_P + 2 * c] = self.v[near + CH_P + 2 * c] + d[0];
+                self.v[i * n + CH_P + 2 * c + 1] = self.v[near + CH_P + 2 * c + 1] + d[1];
             }
         }
-        self.v.iter_mut().for_each(|v| {
-            if v.is_nan() {
-                *v = 0.0
-            }
-        });
     }
     pub(super) fn weights(t: f64, g: usize) -> (usize, [f64; 4]) {
         let i = (t.floor() as i64).clamp(1, g as i64 - 3) as usize;
@@ -378,14 +384,17 @@ impl Nodes {
             [(at(m + 1, m, 1) - at(m - 1, m, 1)) * hx, (at(m, m + 1, 1) - at(m, m - 1, 1)) * hy],
         ])
     }
-    /// Largest |grad rim| over the lattice.
+    /// Largest |grad rim| over real rays inside or near the rim.
     pub fn rim_slope(&self) -> f64 {
+        let g = self.g;
         let mut s = 0.0f64;
-        for j in 0..self.g {
-            for i in 1..self.g {
-                let q = |a: usize, b: usize| self.v[(b * self.g + a) * self.nch + 1];
-                s = s.max((q(i, j) - q(i - 1, j)).abs() / self.h[0]);
-                s = s.max((q(j, i) - q(j, i - 1)).abs() / self.h[1]);
+        for j in 0..g - 1 {
+            for i in 0..g - 1 {
+                let q = [j * g + i, j * g + i + 1, (j + 1) * g + i];
+                let r = q.map(|q| self.v[q * self.nch + 1]);
+                if q.iter().all(|&q| self.real[q]) && r[0] < 1.2 {
+                    s = s.max(((r[1] - r[0]) / self.h[0]).hypot((r[2] - r[0]) / self.h[1]));
+                }
             }
         }
         s
@@ -396,6 +405,34 @@ pub struct Row<'a> {
     v: Vec<f64>,
 }
 impl Row<'_> {
+    /// Lattice ordinate where the coarse cell containing x ends.
+    pub fn cell_end(&self, x: f64) -> f64 {
+        let (i, _) = Nodes::weights((x - self.nd.lo[0]) / self.nd.h[0], self.nd.g);
+        if i + 4 >= self.nd.g { f64::INFINITY } else { self.nd.lo[0] + (i + 2) as f64 * self.nd.h[0] }
+    }
+    /// Cubics c0 + c1 t + c2 t^2 + c3 t^3 of all channels, valid in the coarse
+    /// cell containing x0, with t counted in units of `step` from x0.
+    pub fn cubics(&self, x0: f64, step: f64, out: &mut Vec<[f64; 4]>) {
+        let (i, _) = Nodes::weights((x0 - self.nd.lo[0]) / self.nd.h[0], self.nd.g);
+        let n = self.nd.nch;
+        let s = step / self.nd.h[0];
+        let f = (x0 - self.nd.lo[0]) / self.nd.h[0] - (i + 1) as f64;
+        out.clear();
+        for ch in 0..n {
+            let v: [f64; 4] = std::array::from_fn(|q| self.v[(i + q) * n + ch]);
+            // Monomial form about node i+1, then shifted to f.
+            let c0 = v[1];
+            let c1 = -v[0] / 3.0 - v[1] / 2.0 + v[2] - v[3] / 6.0;
+            let c2 = 0.5 * (v[0] + v[2]) - v[1];
+            let c3 = (v[3] - v[0]) / 6.0 + 0.5 * (v[1] - v[2]);
+            out.push([
+                c0 + f * (c1 + f * (c2 + f * c3)),
+                (c1 + f * (2.0 * c2 + 3.0 * f * c3)) * s,
+                (c2 + 3.0 * f * c3) * s * s,
+                c3 * s * s * s,
+            ]);
+        }
+    }
     pub fn stencil(&self, x: f64) -> (usize, [f64; 4]) {
         let (i, w) = Nodes::weights((x - self.nd.lo[0]) / self.nd.h[0], self.nd.g);
         (i * self.nd.nch, w)

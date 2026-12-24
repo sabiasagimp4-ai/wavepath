@@ -37,8 +37,13 @@ pub fn rows(d: &mut [C32], w: usize, inverse: bool) {
 }
 /// Transpose of a w-wide grid.
 pub fn transpose(a: &[C32], w: usize) -> Vec<C32> {
-    let h = a.len() / w;
     let mut o = vec![C32::default(); a.len()];
+    transpose_into(a, w, &mut o);
+    o
+}
+/// Same, into an existing buffer (fresh pages cost more than the transform).
+pub fn transpose_into(a: &[C32], w: usize, o: &mut [C32]) {
+    let h = a.len() / w;
     const B: usize = 32;
     o.par_chunks_mut(h * B).enumerate().for_each(|(bi, c)| {
         let x0 = bi * B;
@@ -52,7 +57,16 @@ pub fn transpose(a: &[C32], w: usize) -> Vec<C32> {
             }
         }
     });
-    o
+}
+/// Unnormalised transform of `d`; the transposed result replaces `d`, `tmp` is
+/// scratch of any size.
+pub fn fft2_swap(d: &mut Vec<C32>, tmp: &mut Vec<C32>, w: usize, inverse: bool) {
+    let h = d.len() / w;
+    rows(d, w, inverse);
+    tmp.resize(d.len(), C32::default());
+    transpose_into(d, w, tmp);
+    rows(tmp, h, inverse);
+    std::mem::swap(d, tmp);
 }
 /// Unnormalised transform; the result is transposed (x major).
 pub fn fft2_t(mut d: Vec<C32>, w: usize, inverse: bool) -> Vec<C32> {

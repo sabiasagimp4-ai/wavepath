@@ -26,10 +26,16 @@ pub struct Options {
     pub discover: usize,
     /// Families below this fraction of the entering power are dropped.
     pub floor: f64,
-    /// Largest lattice (per axis) before falling back to the ray limit.
+    /// Largest lattice (per axis) before falling back to the ray limit; four
+    /// times as much for families whose diffraction tails matter.
     pub max_n: usize,
     /// Rays per wavelength for families in the ray limit.
     pub splat: usize,
+    /// Families below this fraction of the strongest one are not followed
+    /// individually but light-traced together.
+    pub lump: f64,
+    /// Random walks per wavelength for that remainder.
+    pub walks: usize,
     /// Never use waves: every family in the ray limit.
     pub geometric: bool,
     /// Coarse ray lattice per axis.
@@ -38,12 +44,14 @@ pub struct Options {
     pub verbose: bool,
     /// Only families with this number of reflections.
     pub only: Option<usize>,
+    /// Only the family of this rank (diagnostics).
+    pub rank: Option<usize>,
 }
 impl Default for Options {
     fn default() -> Self {
         Options {
-            lambdas: 48, oversample: 2, discover: 4_000_000, floor: 1e-9, max_n: 32768, splat: 200_000,
-            geometric: false, nodes: 49, seed: 1, verbose: false, only: None,
+            lambdas: 48, oversample: 2, discover: 4_000_000, floor: 1e-9, max_n: 24576, splat: 200_000, lump: 1e-4, walks: 1_000_000,
+            geometric: false, nodes: 49, seed: 1, verbose: false, only: None, rank: None,
         }
     }
 }
@@ -92,6 +100,100 @@ impl Lattice {
     }
 }
 
+const BLOCK: usize = 32;
+
+/// sin and cos of 2 pi x for a block, single precision, vectorisable.
+#[inline(always)]
+fn turns(x: &[f64; BLOCK], s: &mut [f32; BLOCK], c: &mut [f32; BLOCK]) {
+    for q in 0..BLOCK {
+        // Reduce to an eighth turn about the nearest quarter.
+        let n = (x[q] * 4.0).round();
+        let f = ((x[q] - n * 0.25) * 2.0 * PI) as f32;
+        let u = f * f;
+        let sn = f * (1.0 + u * (-1.0 / 6.0 + u * (1.0 / 120.0 + u * (-1.0 / 5040.0 + u * (1.0 / 362880.0)))));
+        let cs = 1.0 + u * (-0.5 + u * (1.0 / 24.0 + u * (-1.0 / 720.0 + u * (1.0 / 40320.0 - u / 3628800.0))));
+        let m = n - 4.0 * (n * 0.25).floor(); // 0..3
+        let odd = m == 1.0 || m == 3.0;
+        let (a, b) = if odd { (cs, sn) } else { (sn, cs) };
+        s[q] = if m >= 2.0 { -a } else { a };
+        c[q] = if m == 1.0 || m == 2.0 { -b } else { b };
+    }
+}
+
+/// Adds `m` consecutive wavelets to the folded sum; returns their raw power.
+#[allow(clippy::too_many_arguments)]
+fn block(
+    cub: &[[f64; 4]], t0: f64, m: usize, k: f64, scale: f64, rim_cell: f64, plates: &[(usize, f64)],
+    tr: &Tracer, field: Option<&[C32]>, acc: &mut [f32], col: usize, w: usize,
+) -> f64 {
+    let at = |ch: usize, t: f64| {
+        let c = &cub[ch];
+        c[0] + t * (c[1] + t * (c[2] + t * c[3]))
+    };
+    let mut a = [1.0f64; BLOCK];
+    // Clearances change by about one cell per sample, so a block whose middle
+    // is further than its own length from an edge is entirely in or out.
+    let tm = t0 + 0.5 * m as f64;
+    let far = BLOCK as f64;
+    let mut edge = |f: &dyn Fn(f64) -> f64| -> bool {
+        let q = f(tm);
+        if q < -far {
+            return false;
+        }
+        if q <= far {
+            for (q, v) in a.iter_mut().enumerate().take(m) {
+                *v *= cover(f(t0 + q as f64));
+            }
+        }
+        true
+    };
+    if !edge(&|t| (1.0 - at(1, t)) / rim_cell) {
+        return 0.0;
+    }
+    for &(c, ic) in plates {
+        let s = tr.screen(c);
+        if !edge(&|t| s.clearance([at(CH_P + 2 * c, t), at(CH_P + 2 * c + 1, t)]) * ic) {
+            return 0.0;
+        }
+    }
+    let mut x = [0.0f64; BLOCK];
+    let cyc = k / (2.0 * PI);
+    for (q, v) in x.iter_mut().enumerate() {
+        *v = at(0, t0 + q as f64) * cyc;
+    }
+    let (mut sn, mut cs) = ([0f32; BLOCK], [0f32; BLOCK]);
+    turns(&x, &mut sn, &mut cs);
+    // A partly covered cell transmits power a, not a^2: keep both weights.
+    let mut pw = [0f32; BLOCK];
+    for q in 0..m {
+        let g = (a[q] * scale) as f32;
+        pw[q] = if a[q] != 0.0 { (1.0 / a[q]) as f32 } else { 0.0 };
+        (cs[q], sn[q]) = (cs[q] * g, sn[q] * g);
+        if let Some(f) = field {
+            let v = C32::new(cs[q], sn[q]) * f[q];
+            (cs[q], sn[q]) = (v.re, v.im);
+        }
+    }
+    let mut e = 0f64;
+    for z in 0..4 {
+        let (jr, ji) = (cub[CH_J + 2 * z], cub[CH_J + 2 * z + 1]);
+        let (re, im) = acc[2 * z * w..(2 * z + 2) * w].split_at_mut(w);
+        let (re, im) = (&mut re[col..col + m], &mut im[col..col + m]);
+        let mut s = 0f32;
+        for q in 0..m {
+            let t = t0 + q as f64;
+            let r = (jr[0] + t * (jr[1] + t * (jr[2] + t * jr[3]))) as f32;
+            let i = (ji[0] + t * (ji[1] + t * (ji[2] + t * ji[3]))) as f32;
+            let (vr, vi) = (r * cs[q] - i * sn[q], r * sn[q] + i * cs[q]);
+            re[q] += vr;
+            im[q] += vi;
+            s += (vr * vr + vi * vi) * pw[q];
+        }
+        e += s as f64;
+    }
+    e
+}
+
 /// Coherent evaluation of a family. Err(reason) if the ray limit should be used.
 /// `wide`: resolve the diffracted tail over the whole detector.
 pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Options) -> Result<(Patch, Report), &'static str> {
@@ -104,7 +206,7 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
     let nc = tr.cross.len();
     let active: Vec<usize> = (0..nc).filter(|&c| !matches!(tr.screen(c), Screen::Empty)).collect();
     // Bodies other than plates with holes modulate the wavefront in depth.
-    let chain = active.len() > 1 && active.iter().any(|&c| !tr.screen(c).is_opaque_plate());
+    let chain = active.iter().any(|&c| !tr.screen(c).is_opaque_plate());
     let last = nc.checked_sub(1);
 
     // --- kernel curvature from the last crossing ---------------------------
@@ -120,6 +222,10 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
         return Err("aperture imaged on detector");
     }
     let gam = dd.mul(b.inv()).sym();
+
+    if folded(tr, &sv, gam) {
+        return Err("wavefront folds");
+    }
 
     // --- detector window ----------------------------------------------------
     let xb = Bounds::of(sv.iter().map(|m| m.xg()));
@@ -139,15 +245,15 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
     let min_period = 16.0 * bs * lam / feature;
     let mut np = [0usize; 2];
     let mut i0 = [0i64; 2];
+    // Same period on both axes, because the edge filter is isotropic.  With
+    // three times the farthest detector distance nothing folds back.
+    let half = 0.5 * xb.size()[0].max(xb.size()[1]) + 8.0 * fringe;
+    let mut period = (2.5 * half).max(min_period);
+    if wide {
+        let far = (0..2).map(|q| (sb.hi[q] - xc[q]).max(xc[q] - sb.lo[q])).fold(0.0, f64::max);
+        period = period.max(3.0 * far);
+    }
     for q in 0..2 {
-        let half = 0.5 * xb.size()[q] + 8.0 * fringe;
-        let period = if wide {
-            let far = (sb.hi[q] - xc[q]).max(xc[q] - sb.lo[q]);
-            (2.5 * far).max(2.5 * half)
-        } else {
-            2.5 * half
-        }
-        .max(min_period);
         np[q] = good_size((period / lat.step[q]).ceil().max(16.0) as usize);
         i0[q] = ((xc[q] - lat.lo[q]) / lat.step[q]).round() as i64 - np[q] as i64 / 2;
     }
@@ -180,22 +286,22 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
             n[q] = good_size(n[q]);
         }
     }
-    if n[0].max(n[1]) > if chain { o.max_n.min(12288) } else { o.max_n } {
+    if n[0].max(n[1]) > if chain { 12288 } else if wide { 4 * o.max_n } else { o.max_n } {
         return Err("lattice too fine");
     }
-    let mut fl = Field { nx: n[0], ny: n[1], lo: [0.0; 2], d: dxi, m: vec![] };
+    let mut fl = Field { nx: n[0], ny: n[1], lo: [0.0; 2], d: dxi, m: vec![], tmp: vec![] };
     let m = bx.mid();
     fl.lo = [m[0] - 0.5 * (n[0] - 1) as f64 * dxi[0], m[1] - 0.5 * (n[1] - 1) as f64 * dxi[1]];
     let box_n = Bounds { lo: fl.lo, hi: [fl.lo[0] + (n[0] - 1) as f64 * dxi[0], fl.lo[1] + (n[1] - 1) as f64 * dxi[1]] };
     let nd = Nodes::build(tr, &sv, gam, xc, box_n.grow(1.0 + 1e-9, 0.0), o.nodes);
-    if nd.filled > nd.g * nd.g / 2 {
-        return Err("wavefront folded");
-    }
 
     // --- diffracting bodies in depth ------------------------------------------
     if chain {
         fl.m = vec![C32::new(1.0, 0.0); n[0] * n[1]];
         let mut prev: Option<usize> = None;
+        let t0 = std::time::Instant::now();
+        // Half the angle subtended by the lattice period, seen from the end.
+        let bend = 0.5 * np[0].max(np[1]) as f64 * lat.step[0].max(lat.step[1]) / bs;
         for &c in &active {
             if let Some(p) = prev {
                 let (later, _, _) = tr.wavelet(chief, Some(p)).ok_or("chief ray lost")?;
@@ -205,6 +311,16 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
             let ob = &sc.objects[tr.cross[c].1];
             let cx = Ctx { nodes: &nd, sp: tr.sp, c, a: nd.dpos(c), host: tr.sp.n[ob.neg].re };
             fl.apply(tr.screen(c), &cx);
+            if tr.screen(c).is_opaque_plate() {
+                let pad = tr
+                    .wavelet(chief, Some(c))
+                    .and_then(|w| w.0.last().map(|m| m.det().abs().sqrt()))
+                    .map_or(0.0, |r| r * bend * nd.dpos(c).det().abs().sqrt().recip());
+                fl.crop(pad);
+            }
+            if std::env::var_os("WAVEPATH_TIMES").is_some() {
+                eprintln!("    {} {:.2}s", ob.name, t0.elapsed().as_secs_f64());
+            }
             prev = Some(c);
         }
         // Wavelets start from the last crossing whether or not it is active.
@@ -216,6 +332,8 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
             }
         }
     }
+
+    let n = if chain { [fl.nx, fl.ny] } else { n };
 
     // --- fold onto the detector lattice and transform -------------------------
     let plates: Vec<(usize, f64)> = if chain {
@@ -230,49 +348,41 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
     let y0 = [0, 1].map(|q| lat.lo[q] + (i0[q] as f64 + lat.jitter[q]) * lat.step[q] - xc[q]);
     let scale = dxi[0] * dxi[1] / lam;
     let (w, h) = (np[0], np[1]);
-    let mut out = vec![C32::default(); 4 * w * h];
+    let mut out = vec![[0f32; 8]; 0];
+    out.resize(w * h, [0f32; 8]);
     let fluxes: Vec<f64> = out
-        .par_chunks_mut(4 * w)
+        .par_chunks_mut(w)
         .enumerate()
         .map(|(r, line)| {
+            // Structure-of-arrays accumulators for one output row.
+            let mut acc = vec![0f32; 8 * w];
             let mut e = 0.0;
+            let mut cub = vec![];
             for j in (r..n[1]).step_by(h) {
                 let ey = fl.lo[1] + j as f64 * dxi[1];
                 let row = nd.row(ey);
-                for i in 0..n[0] {
-                    let ex = fl.lo[0] + i as f64 * dxi[0];
-                    let st = row.stencil(ex);
-                    let mut a = cover((1.0 - row.get(&st, 1)) / rim_cell);
-                    if a == 0.0 {
-                        continue;
-                    }
-                    for &(c, ic) in &plates {
-                        let p = [row.get(&st, CH_P + 2 * c), row.get(&st, CH_P + 2 * c + 1)];
-                        a *= cover(tr.screen(c).clearance(p) * ic);
-                    }
-                    if a == 0.0 {
-                        continue;
-                    }
-                    // A partly covered cell transmits power a, not a^2.
-                    let e_edge = 1.0 / a;
-                    let mut g = C64::from(a * scale);
-                    if chain {
-                        let v = fl.m[j * n[0] + i];
-                        g *= C64::new(v.re as f64, v.im as f64);
-                    }
-                    if g.norm_sqr() == 0.0 {
-                        continue;
-                    }
-                    let ph = k * (row.get(&st, 0) - ref_psi + ex * y0[0] + ey * y0[1]);
-                    let (s, c) = ph.sin_cos();
-                    g *= C64::new(c, s);
-                    let q = &mut line[4 * (i % w)..4 * (i % w) + 4];
-                    for z in 0..4 {
-                        let v = g * C64::new(row.get(&st, CH_J + 2 * z), row.get(&st, CH_J + 2 * z + 1));
-                        e += v.norm_sqr() * e_edge;
-                        q[z] += C32::new(v.re as f32, v.im as f32);
+                let mut i = 0;
+                while i < n[0] {
+                    // Within one coarse cell every channel is a single cubic.
+                    let ex0 = fl.lo[0] + i as f64 * dxi[0];
+                    let end = ((row.cell_end(ex0) - fl.lo[0]) / dxi[0]).ceil().min(n[0] as f64) as usize;
+                    let end = end.max(i + 1);
+                    row.cubics(ex0, dxi[0], &mut cub);
+                    // Fold the linear phase of the output offset into psi.
+                    cub[0][0] += ex0 * y0[0] + ey * y0[1] - ref_psi;
+                    cub[0][1] += dxi[0] * y0[0];
+                    let start = i;
+                    while i < end {
+                        let col = i % w;
+                        let m = BLOCK.min(end - i).min(w - col);
+                        let t0 = (i - start) as f64;
+                        e += block(&cub, t0, m, k, scale, rim_cell, &plates, tr, chain.then(|| &fl.m[j * n[0] + i..]), &mut acc, col, w);
+                        i += m;
                     }
                 }
+            }
+            for (i, o) in line.iter_mut().enumerate() {
+                *o = std::array::from_fn(|q| acc[q * w + i]);
             }
             e
         })
@@ -282,7 +392,7 @@ pub fn coherent(tr: &Tracer, seeds: &[P2], lat: &Lattice, wide: bool, o: &Option
     let comp: Vec<Vec<C32>> = (0..4)
         .into_par_iter()
         .map(|z| {
-            let c: Vec<C32> = out.iter().skip(z).step_by(4).copied().collect();
+            let c: Vec<C32> = out.iter().map(|o| C32::new(o[2 * z], o[2 * z + 1])).collect();
             let t = fft2_t(c, w, true);
             transpose(&t, h)
         })
@@ -380,16 +490,45 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
             continue;
         }
         let top = fam[0].power;
+        let all = fam.len();
+        fam.retain(|f| f.power > o.lump * top);
         if o.verbose {
-            eprintln!("{} path families discovered from {} random walks", fam.len(), o.discover);
+            eprintln!("{all} path families from {} random walks; {} followed one by one", o.discover, fam.len());
         }
         let norm = l.candela * l.spectrum.per_lumen() * dl;
+        if o.only.is_none() && o.rank.is_none() && all > fam.len() {
+            let known = fam.iter().map(|f| f.seq.clone()).collect();
+            let stride = (o.lambdas / 48).max(1);
+            let ia = (s.nx * s.ny) as f64 / (s.width * s.height);
+            let mut total = 0.0;
+            for li in (0..o.lambdas).step_by(stride) {
+                let nm = (LMIN + (li as f64 + stride as f64 * g.f()) * dl).min(LMAX);
+                let sp = sc.at(nm);
+                let c = cmf(nm).map(|v| v * norm * l.spectrum.at(nm) * stride as f64 * LUX);
+                for (x, w, m) in tail(sc, &sp, source_point(l, &mut g), o.walks, g.next(), &known) {
+                    let j = jones(&m);
+                    let (a, b) = (stokes_of(j[0][0], j[1][0]), stokes_of(j[0][1], j[1][1]));
+                    let i = ((x[0] - s.center[0]) / s.width + 0.5) * s.nx as f64;
+                    let k = ((x[1] - s.center[1]) / s.height + 0.5) * s.ny as f64;
+                    let i = (k as usize).min(s.ny - 1) * s.nx + (i as usize).min(s.nx - 1);
+                    im.add(i, std::array::from_fn(|q| 0.5 * (a[q] + b[q]) * w * ia), &c);
+                    total += w * m.power() / o.lambdas as f64 * stride as f64;
+                }
+            }
+            if o.verbose {
+                let d = (src.z - sc.aim.front_z).abs();
+                eprintln!("  remainder: {} families, power {:.2e} (ray limit)", all - fam.len(), total * d * d / (PI * sc.aim.front_radius.powi(2)));
+            }
+        }
         for (fi, f) in fam.iter().enumerate() {
+            if o.rank.is_some_and(|r| r != fi) {
+                continue;
+            }
             // Weak families need fewer wavelengths for the same absolute noise.
             let wide = f.power > 1e-2 * top;
             let t0 = std::time::Instant::now();
             let stride = if wide { 1 } else { (o.lambdas / 48).max(1) };
-            let mut first: Option<Report> = None;
+            let mut first: Option<(Report, f64)> = None;
             for li in (0..o.lambdas).step_by(stride) {
                 let nm = LMIN + (li as f64 + stride as f64 * g.f()) * dl;
                 if nm >= LMAX {
@@ -430,14 +569,17 @@ pub fn render(sc: &Scene, o: &Options) -> Image {
                         r
                     }
                 };
-                if first.is_none() && nm > 540.0 {
-                    first = Some(rep);
+                if o.verbose && first.is_none() && (nm > 540.0 || li + stride >= o.lambdas) {
+                    // Independent check: the ray limit must carry the same power.
+                    let mut tmp = vec![[0.0; 4]; s.nx * s.ny];
+                    let ray = incoherent(&tr, &f.seeds, 40_000, 9, &mut tmp).flux;
+                    first = Some((rep, ray));
                 }
             }
-            if let (true, Some(r)) = (o.verbose, first) {
+            if let Some((r, ray)) = first {
                 eprintln!(
-                    "{fi:3} {:24} power {:.2e}  {:?} ({}) lattice {}x{} fringe {:.1} um  {:.1}s",
-                    f.label(sc), f.power, r.method, r.why, r.n[0], r.n[1], r.fringe * 1e3, t0.elapsed().as_secs_f64()
+                    "{fi:3} {:24} power {:.2e}  {:?} ({}) lattice {}x{} fringe {:.1} um  wave/ray power {:.3}  {:.1}s",
+                    f.label(sc), f.power, r.method, r.why, r.n[0], r.n[1], r.fringe * 1e3, r.flux / ray, t0.elapsed().as_secs_f64()
                 );
             }
         }

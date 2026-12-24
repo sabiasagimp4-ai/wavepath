@@ -51,6 +51,7 @@ fn run() -> Result<(), String> {
                 seed: num("--seed", 1.0)? as u64,
                 geometric: flag("--geometric"),
                 only: opt("--only-reflections").and_then(|v| v.parse().ok()),
+                rank: opt("--rank").and_then(|v| v.parse().ok()),
                 verbose: true,
                 ..d
             };

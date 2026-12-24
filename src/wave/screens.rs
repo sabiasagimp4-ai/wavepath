@@ -13,6 +13,7 @@ pub struct Field {
     pub lo: P2,
     pub d: P2,
     pub m: Vec<C32>,
+    pub tmp: Vec<C32>,
 }
 pub struct Ctx<'a> {
     pub nodes: &'a Nodes,
@@ -25,10 +26,52 @@ pub struct Ctx<'a> {
     pub host: f64,
 }
 
-/// Coverage of a lattice cell by an edge at signed distance s.
+/// Half width, in cells, of the low-pass kernel for features finer than a cell.
+pub const EDGE: f64 = 3.0;
+/// Lanczos kernel: flat over the band used, unit area to 1 %.
+fn kernel(s: f64) -> f64 {
+    let q = |x: f64| if x == 0.0 { 1.0 } else { (PI * x).sin() / (PI * x) };
+    if s.abs() >= EDGE { 0.0 } else { q(s) * q(s / EDGE) }
+}
+static LINE_LUT: std::sync::LazyLock<Vec<f64>> =
+    std::sync::LazyLock::new(|| (0..=1537).map(|i| kernel(i as f64 / 512.0)).collect());
+fn line(s: f64) -> f64 {
+    let t = s.abs() * 512.0;
+    if t >= 1536.0 {
+        return 0.0;
+    }
+    let i = t as usize;
+    LINE_LUT[i] + (t - i as f64) * (LINE_LUT[i + 1] - LINE_LUT[i])
+}
+static EDGE_LUT: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
+    let k = kernel;
+    let n = 6144;
+    let h = 2.0 * EDGE / n as f64;
+    let mut v = vec![0.0];
+    for i in 0..n {
+        let s = -EDGE + i as f64 * h;
+        v.push(v[i] + h * (k(s) + 4.0 * k(s + 0.5 * h) + k(s + h)) / 6.0);
+    }
+    let t = v[n];
+    v.iter_mut().for_each(|x| *x /= t);
+    v
+});
+/// Opaque edge at signed distance s (cells, >0 open), low-passed to the
+/// lattice band: flat response over the detector, and nothing folds back from
+/// beyond it.  (Area coverage would dim diffraction spikes outwards and wrap
+/// them round the detector.)
 #[inline]
 pub fn cover(s: f64) -> f64 {
-    (s + 0.5).clamp(0.0, 1.0)
+    if s <= -EDGE {
+        return 0.0;
+    }
+    if s >= EDGE {
+        return 1.0;
+    }
+    let l = &*EDGE_LUT;
+    let t = (s + EDGE) / (2.0 * EDGE) * (l.len() - 1) as f64;
+    let i = (t as usize).min(l.len() - 2);
+    l[i] + (t - i as f64) * (l[i + 1] - l[i])
 }
 fn cis(p: f64) -> C32 {
     let (s, c) = p.sin_cos();
@@ -39,7 +82,7 @@ impl Field {
     pub fn ones(b: Bounds, d: P2, nx: usize, ny: usize) -> Field {
         let m = b.mid();
         let lo = [m[0] - 0.5 * nx as f64 * d[0], m[1] - 0.5 * ny as f64 * d[1]];
-        Field { nx, ny, lo, d, m: vec![C32::new(1.0, 0.0); nx * ny] }
+        Field { nx, ny, lo, d, m: vec![C32::new(1.0, 0.0); nx * ny], tmp: vec![] }
     }
     fn pos_rows(&mut self, cx: &Ctx, f: impl Fn(&mut C32, P2) + Sync) {
         let (nx, lo, d) = (self.nx, self.lo, self.d);
@@ -51,15 +94,44 @@ impl Field {
             }
         });
     }
+    /// Drop lattice rows and columns that a stop has made dark, keeping room
+    /// for light to spread by `pad` label units.
+    pub fn crop(&mut self, pad: f64) {
+        let (nx, ny) = (self.nx, self.ny);
+        let lit = |v: &C32| v.norm_sqr() > 1e-10;
+        let y: Vec<usize> = (0..ny).filter(|j| self.m[j * nx..(j + 1) * nx].iter().any(lit)).collect();
+        let x: Vec<usize> = (0..nx).filter(|i| (0..ny).step_by(8).any(|j| lit(&self.m[j * nx + i]))).collect();
+        let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (x.first(), x.last(), y.first(), y.last()) else { return };
+        let fit = |a: usize, b: usize, n: usize, d: f64| {
+            let p = (pad / d).ceil() as usize + 8;
+            let m = good_size(b - a + 1 + 2 * p);
+            if m >= n { (0, n) } else { (((a + b) / 2).saturating_sub(m / 2).min(n - m), m) }
+        };
+        let ((ox, mx), (oy, my)) = (fit(x0, x1, nx, self.d[0]), fit(y0, y1, ny, self.d[1]));
+        if std::env::var_os("WAVEPATH_TIMES").is_some() {
+            eprintln!("    crop {nx}x{ny} -> {mx}x{my} (lit {x0}..{x1}, {y0}..{y1}, pad {:.0})", pad / self.d[0]);
+        }
+        if mx * my * 10 > nx * ny * 9 {
+            return;
+        }
+        self.m = (oy..oy + my).flat_map(|j| &self.m[j * nx + ox..j * nx + ox + mx]).copied().collect();
+        self.lo = [self.lo[0] + ox as f64 * self.d[0], self.lo[1] + oy as f64 * self.d[1]];
+        (self.nx, self.ny) = (mx, my);
+    }
     /// Carry the modulation from one crossing to the next.  In label space a
     /// modulation of frequency f shears by lambda Z f: this is Fresnel
     /// diffraction with the effective distance supplied by the rays.
     pub fn propagate(&mut self, z: M2, lambda: f64) {
         let (nx, ny, d) = (self.nx, self.ny, self.d);
-        let mut t = fft2_t(std::mem::take(&mut self.m), nx, false);
+        // Films a few um apart: the largest phase of the kernel is negligible.
+        let f2 = 0.25 / (d[0] * d[0]) + 0.25 / (d[1] * d[1]);
+        if PI * lambda * z.0.iter().flatten().map(|v| v * v).sum::<f64>().sqrt() * f2 < 0.2 {
+            return;
+        }
+        fft2_swap(&mut self.m, &mut self.tmp, nx, false);
         let q = z.sym().0;
         let s = 1.0 / (nx * ny) as f32;
-        t.par_chunks_mut(ny).enumerate().for_each(|(i, col)| {
+        self.m.par_chunks_mut(ny).enumerate().for_each(|(i, col)| {
             let fx = freq(i, nx) / (nx as f64 * d[0]);
             for (j, v) in col.iter_mut().enumerate() {
                 let fy = freq(j, ny) / (ny as f64 * d[1]);
@@ -67,7 +139,7 @@ impl Field {
                 *v *= cis(-PI * lambda * p) * s;
             }
         });
-        self.m = fft2_t(t, ny, true);
+        fft2_swap(&mut self.m, &mut self.tmp, ny, true);
     }
 
     pub fn apply(&mut self, scr: &Screen, cx: &Ctx) {
@@ -120,16 +192,18 @@ impl Field {
                         modes.iter().map(|m| m[3] * (m[0] * x + m[1] * y + m[2]).cos()).sum()
                     })
                     .collect();
-                let nd = Nodes { g: n, lo: b.lo, h, nch: 1, v: tab, filled: 0 };
+                let nd = Nodes { g: n, lo: b.lo, h, nch: 1, v: tab, real: vec![] };
                 self.pos_rows(cx, |m, p| *m *= cis(sp.k * dn * nd.sample(p)));
             }
             Screen::RadialCells { rows, wall, depth, jitter, membrane, host, r0, seed } => {
                 let step = 2.0 * PI / *rows as f64;
                 let mut g = Rng::new(*seed);
                 let off: Vec<f64> = (0..*rows).map(|_| jitter * g.normal().clamp(-2.0, 2.0) * step).collect();
-                // Column average of the membrane's phase delay.
-                let e = cis(sp.k * (sp.n[*membrane].re - sp.n[*host].re) * depth) - 1.0;
-                let dens = wall / cell;
+                // Light diffracts around a wall much thinner than
+                // sqrt(lambda * depth) while passing it, so what counts is the
+                // index averaged over that width, not a phase screen per wall.
+                // Deep structures must be given as several slices.
+                let ph = sp.k * (sp.n[*membrane].re - sp.n[*host].re) * depth * wall / cell;
                 self.pos_rows(cx, |m, p| {
                     let r = p[0].hypot(p[1]);
                     if r < *r0 {
@@ -138,12 +212,13 @@ impl Field {
                     let a = p[1].atan2(p[0]).rem_euclid(2.0 * PI);
                     let i = (a / step).round() as i64;
                     let mut c = 0.0;
-                    for q in i - 1..=i + 1 {
+                    let near = ((EDGE * cell / (r * step)) as i64 + 1).min(6);
+                    for q in i - near..=i + near {
                         let w = q.rem_euclid(*rows as i64) as usize;
                         let s = r * (a - (q as f64 * step + off[w])) / cell;
-                        c += (1.0 - s.abs()).max(0.0);
+                        c += line(s);
                     }
-                    *m *= e * (c * dens) as f32 + 1.0;
+                    *m *= cis(ph * c);
                 });
             }
             Screen::Hair { segs, fiber } => self.hair(segs, sp.n[*fiber], cx, cell, bend),
@@ -180,7 +255,7 @@ impl Field {
             .map(|s| {
                 let a = self.locate(cx, ai, [s.0.x, s.0.y]);
                 let b = self.locate(cx, ai, [s.1.x, s.1.y]);
-                let pad = s.2 / cell * 1.5 + 4.0;
+                let pad = s.2 / cell * 1.5 + 6.0;
                 (a[1].min(b[1]) - pad, a[1].max(b[1]) + pad, a[0].min(b[0]) - pad, a[0].max(b[0]) + pad)
             })
             .collect();
@@ -205,7 +280,7 @@ impl Field {
                     let t = (px * v.x + py * v.y) / l2.max(1e-30);
                     let tc = t.clamp(0.0, 1.0);
                     let rho = (px - tc * v.x).hypot(py - tc * v.y);
-                    if rho < s.2 + cell {
+                    if rho < s.2 + EDGE * cell {
                         done.push((i, rho, s.2, sing, t == tc));
                     }
                 }
@@ -278,14 +353,16 @@ impl Field {
             .map(|i| {
                 let c = (1.0 - (i as f64 / NT as f64 * 0.95).powi(2)).sqrt();
                 let (a, b) = mie.s(c);
-                -(a + b) * 0.5 / c * (2.0 * PI / (k * k * area)) / (nx * ny) as f64
+                -(a + b) * 0.5 / c.sqrt() * (2.0 * PI / (k * k * area)) / (nx * ny) as f64
             })
             .collect();
         let b = cx.a.inv().t();
         let sinc4 = |u: f64| if u == 0.0 { 1.0 } else { ((PI * u).sin() / (PI * u)).powi(4) };
         let (d, sc) = (self.d, NT as f64 / 0.95);
+        let wy: Vec<f64> = (0..ny).map(|j| 1.0 / sinc4(freq(j, ny) / ny as f64)).collect();
         t.par_chunks_mut(ny).enumerate().for_each(|(i, col)| {
             let ux = freq(i, nx) / nx as f64;
+            let wx = 1.0 / sinc4(ux);
             for (j, v) in col.iter_mut().enumerate() {
                 let uy = freq(j, ny) / ny as f64;
                 let f = b.ap([ux / d[0], uy / d[1]]);
@@ -296,7 +373,7 @@ impl Field {
                     continue;
                 }
                 let w = s - q as f64;
-                let h = (lut[q] * (1.0 - w) + lut[q + 1] * w) / (sinc4(ux) * sinc4(uy));
+                let h = (lut[q] * (1.0 - w) + lut[q + 1] * w) * (wx * wy[j]);
                 *v *= C32::new(h.re as f32, h.im as f32);
             }
         });

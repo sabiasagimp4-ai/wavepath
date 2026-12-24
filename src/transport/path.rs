@@ -60,6 +60,7 @@ impl Walk<'_> {
             let t_hit = hit.as_ref().map_or(f64::INFINITY, |h| h.1.t);
             // Volume scattering.
             let mut site: Option<(&MiePhase, V3)> = None;
+            let mut layer = false;
             if let Some((ext, ph)) = &sp.phase[med] {
                 let t = -(1.0 - g.f()).ln() / ext;
                 if t < t_hit {
@@ -106,6 +107,7 @@ impl Walk<'_> {
                             if g.f() < 1.0 - (-tau / d.dot(h.n).abs()).exp() {
                                 m = m.scale(ph.sigma_s / ph.sigma_t);
                                 site = Some((ph, o));
+                                layer = true;
                             }
                         }
                     }
@@ -139,7 +141,8 @@ impl Walk<'_> {
             }
             if let Some((ph, p)) = site {
                 o = p;
-                for l in 0..sc.lights.len() {
+                // Point light -> thin particle layer is the wave integrator's.
+                for l in 0..if layer { 0 } else { sc.lights.len() } {
                     if let Some((dl, e)) = self.light(l, o, med, g) {
                         let (q, _) = Self::scatter(ph, d, rf, dl);
                         add(&m.mul(&q), [e, 0., 0., 0.]);
@@ -176,6 +179,10 @@ pub fn render(sc: &Scene, spp: usize, seed: u64) -> Image {
     let s = &sc.sensor;
     let mut im = Image::new(s.nx, s.ny);
     let dz = sc.aim.back_z - s.z;
+    const TILES: usize = 24;
+    let mid = &sps[NL / 2];
+    let pupils: Vec<Option<(P2, f64)>> =
+        (0..TILES * TILES).into_par_iter().map(|t| exit_pupil(sc, mid, t % TILES, t / TILES, TILES)).collect();
     im.px.par_chunks_mut(s.nx).enumerate().for_each(|(j, row)| {
         let mut g = Rng::new(seed.wrapping_mul(0x1000003) ^ j as u64);
         for (i, px) in row.iter_mut().enumerate() {
@@ -189,14 +196,32 @@ pub fn render(sc: &Scene, spp: usize, seed: u64) -> Image {
                     s.center[1] + ((j as f64 + g.f()) / s.ny as f64 - 0.5) * s.height,
                     s.z,
                 );
-                let u = g.disk().map(|x| x * sc.aim.back_radius);
+                // Mixture of the full aim disc and the pilot's exit pupil.
+                let ra = sc.aim.back_radius;
+                let tile = pupils[(j * TILES / s.ny) * TILES + i * TILES / s.nx];
+                let (u, pdf) = match tile {
+                    None => (g.disk().map(|x| x * ra), 1.0 / (PI * ra * ra)),
+                    Some((c, r)) => {
+                        let u = if g.f() < 0.9 {
+                            let d = g.disk();
+                            [c[0] + r * d[0], c[1] + r * d[1]]
+                        } else {
+                            g.disk().map(|x| x * ra)
+                        };
+                        if u[0].hypot(u[1]) > ra {
+                            continue;
+                        }
+                        let near = (u[0] - c[0]).hypot(u[1] - c[1]) <= r;
+                        (u, 0.1 / (PI * ra * ra) + if near { 0.9 / (PI * r * r) } else { 0.0 })
+                    }
+                };
                 let w = v3(u[0], u[1], sc.aim.back_z) - o;
                 let r2 = w.dot(w);
                 let d = w * (1.0 / r2.sqrt());
                 let rf = detector_axis(-d);
                 let mut st = Walk { sc, sp, li: &li[l] }.radiance(o, d, sc.sensor_medium, rf, &mut g);
                 let cos2 = dz * dz / r2;
-                let k = LUX * PI * sc.aim.back_radius.powi(2) * cos2 / r2 * (LMAX - LMIN) / spp as f64;
+                let k = LUX / pdf * cos2 / r2 * (LMAX - LMIN) / spp as f64;
                 st.iter_mut().for_each(|v| *v *= k);
                 add(px, st, &cmf(sp.nm));
             }
@@ -209,4 +234,56 @@ pub fn render(sc: &Scene, spp: usize, seed: u64) -> Image {
 fn detector_axis(d: V3) -> V3 {
     let x = v3(1., 0., 0.);
     (x - d * x.dot(d)).unit()
+}
+
+/// Where on the aim disc do rays from this part of the detector pass every
+/// diaphragm by refraction alone?  Guides sampling; carries no radiometry.
+fn exit_pupil(sc: &Scene, sp: &Spectral, tx: usize, ty: usize, tiles: usize) -> Option<(P2, f64)> {
+    if !sc.objects.iter().any(|o| matches!(&o.material, Material::Screen(s) if s.is_opaque_plate())) {
+        return None;
+    }
+    let s = &sc.sensor;
+    let mut g = Rng::new(0xA1 + (ty * tiles + tx) as u64);
+    let mut ok = vec![];
+    for _ in 0..6000 {
+        let o = v3(
+            s.center[0] + ((tx as f64 + g.f()) / tiles as f64 - 0.5) * s.width,
+            s.center[1] + ((ty as f64 + g.f()) / tiles as f64 - 0.5) * s.height,
+            s.z,
+        );
+        let u = g.disk().map(|x| x * sc.aim.back_radius);
+        let mut p = o;
+        let mut d = (v3(u[0], u[1], sc.aim.back_z) - o).unit();
+        for _ in 0..64 {
+            let Some((i, h)) = nearest(sc, p, d, false) else { break };
+            p = h.p;
+            let ob = &sc.objects[i];
+            match &ob.material {
+                Material::Interface(_) => {
+                    let from_pos = d.dot(h.n) < 0.0;
+                    let n = if from_pos { h.n } else { -h.n };
+                    let (m1, m2) = if from_pos { (ob.pos, ob.neg) } else { (ob.neg, ob.pos) };
+                    let (n1, n2) = (sp.n[m1].re, sp.n[m2]);
+                    let Some(ct) = amplitudes(n1, n2, &[], -d.dot(n), sp.nm).cos_t else { break };
+                    d = refract(d, n, n1 / n2.re, ct);
+                }
+                Material::Screen(s) => {
+                    if s.clearance([p.x, p.y]) < 0.0 {
+                        break;
+                    }
+                    if s.is_opaque_plate() {
+                        ok.push(u);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    if ok.len() < 20 {
+        return None;
+    }
+    let n = ok.len() as f64;
+    let c = [ok.iter().map(|p| p[0]).sum::<f64>() / n, ok.iter().map(|p| p[1]).sum::<f64>() / n];
+    let r = ok.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).fold(0.0, f64::max);
+    Some((c, 1.1 * r))
 }

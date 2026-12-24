@@ -535,7 +535,12 @@ impl Scene {
             match e {
                 Element::Stack(st) => {
                     let (mut z, mut med) = (st.z0, id(&st.medium)?);
+                    let last = st.rows.len() - 1;
                     for (i, r) in st.rows.into_iter().enumerate() {
+                        // Coincident surfaces would be stepped over by a ray.
+                        if r.t < 1e-5 && i < last {
+                            return Err(format!("row {i}: spacing must be at least 1e-5 mm"));
+                        }
                         let ap = 0.5 * r.d;
                         let shape = Shape::Conic { z, r: r.r, k: r.k, ap };
                         let (name, after, m) = if let Some(s) = r.screen {

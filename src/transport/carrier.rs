@@ -37,7 +37,8 @@ impl Carrier {
     pub fn advance(&mut self, t: f64, sp: &Spectral) {
         self.p = self.p + self.d * t;
         self.opl += t * sp.n[self.med].re;
-        let a = sp.absorb[self.med];
+        // Absorption, plus light scattered out of the coherent beam.
+        let a = sp.absorb[self.med] + sp.phase[self.med].as_ref().map_or(0.0, |p| p.0);
         if a > 0.0 {
             let f = (-0.5 * a * t).exp();
             self.e = self.e.map(|e| e * f);
