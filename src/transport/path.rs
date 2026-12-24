@@ -2,6 +2,9 @@
 //! Each path has one wavelength (so dispersion is exact) and accumulates the
 //! product of Mueller matrices from the detector outwards.
 //!
+//! Extended emitters are found both by aiming at them from diffuse surfaces
+//! and smoke, and by chance; the two are combined by the balance heuristic.
+//!
 //! Paths from a *point* light that meet only specular surfaces are measure
 //! zero here; they belong to the wave integrator, so the two images add.
 use super::families::nearest;
@@ -18,6 +21,11 @@ struct Walk<'a> {
     sc: &'a Scene,
     sp: &'a Spectral,
     li: &'a [f64],
+    /// Radiance of every emitter at this wavelength (0 for other objects).
+    glow: &'a [f64],
+    emitters: &'a [usize],
+    /// Leave out what `light` covers.
+    split: bool,
 }
 
 impl Walk<'_> {
@@ -38,6 +46,44 @@ impl Walk<'_> {
         Some((d, self.li[i] / (r * r) * (-ext * r).exp()))
     }
 
+    /// Direction to a random point of an emitter: (direction, object, pdf).
+    fn aim(&self, p: V3, g: &mut Rng) -> Option<(V3, usize, f64)> {
+        let i = self.emitters[(g.f() * self.emitters.len() as f64) as usize];
+        let d = match &self.sc.objects[i].shape {
+            Shape::Sphere { c, r } => {
+                let w = *c - p;
+                let q = 1.0 - r * r / w.dot(w);
+                if q <= 0.0 {
+                    return None;
+                }
+                let ct = 1.0 - g.f() * (1.0 - q.sqrt());
+                let (st, a) = ((1.0 - ct * ct).max(0.0).sqrt(), 2.0 * PI * g.f());
+                let w = w.unit();
+                let x = w.perp();
+                (w * ct + x * (st * a.cos()) + w.cross(x) * (st * a.sin())).unit()
+            }
+            Shape::Patch { o, u, v, tri: false } => (*o + *u * g.f() + *v * g.f() - p).unit(),
+            _ => return None,
+        };
+        Some((d, i, self.aim_pdf(p, d, i)))
+    }
+    /// Density per steradian with which `aim` at p yields d towards emitter i.
+    fn aim_pdf(&self, p: V3, d: V3, i: usize) -> f64 {
+        let q = match &self.sc.objects[i].shape {
+            Shape::Sphere { c, r } => {
+                let q = 1.0 - r * r / (*c - p).dot(*c - p);
+                if q <= 0.0 { 0.0 } else { 1.0 / (2.0 * PI * (1.0 - q.sqrt())) }
+            }
+            Shape::Patch { o, u, v, tri: false } => {
+                let n = u.cross(*v);
+                let t = (*o - p).dot(n) / d.dot(n);
+                t * t / d.dot(n).abs()
+            }
+            _ => 0.0,
+        };
+        q / self.emitters.len() as f64
+    }
+
     /// Mueller matrix, to the frame (x axis `rf`) of light leaving along `-d`,
     /// of scattering from incoming light direction `-d2`; returns new x axis.
     fn scatter(ph: &MiePhase, d: V3, rf: V3, d2: V3) -> (Mueller, V3) {
@@ -55,6 +101,12 @@ impl Walk<'_> {
             let r = m.ap(s);
             (0..4).for_each(|i| out[i] += r[i]);
         };
+        // Last vertex and its direction density, if nothing but free
+        // flight has happened since.
+        let mut last: Option<(V3, f64)> = None;
+        // Has the path met a non-specular vertex; did it reach the first one
+        // straight from the camera; has it met a glass body since the last?
+        let (mut met, mut clear, mut bent) = (false, true, false);
         for depth in 0..160 {
             let hit = nearest(sc, o, d, false);
             let t_hit = hit.as_ref().map_or(f64::INFINITY, |h| h.1.t);
@@ -75,9 +127,12 @@ impl Walk<'_> {
                 let ob = &sc.objects[i];
                 match &ob.material {
                     Material::Absorber => break,
-                    Material::Emitter(s, lum) => {
-                        // cd/m^2 -> W/sr/mm^2/nm.
-                        add(&m, [lum * 1e-6 * s.per_lumen() * s.at(sp.nm), 0., 0., 0.]);
+                    Material::Emitter(..) => {
+                        if self.split && met && clear && bent {
+                            break;
+                        }
+                        let w = last.map_or(1.0, |(p, q)| q / (q + self.aim_pdf(p, d, i)));
+                        add(&m, [w * self.glow[i], 0., 0., 0.]);
                         break;
                     }
                     Material::Lambert(rho) => {
@@ -88,18 +143,37 @@ impl Walk<'_> {
                                 add(&m, [e * dl.dot(n).max(0.0) / PI, 0., 0., 0.]);
                             }
                         }
+                        (clear, met, bent) = (clear && (met || !bent), true, false);
+                        let at = o + n * 1e-7;
+                        if !self.emitters.is_empty() {
+                            if let Some((dl, i, q)) = self.aim(at, g) {
+                                let c = dl.dot(n) / PI;
+                                if c > 0.0 {
+                                    if let Some((k, h)) = nearest(sc, at, dl, false) {
+                                        if k == i {
+                                            let ext = sp.absorb[med] + sp.phase[med].as_ref().map_or(0.0, |p| p.0);
+                                            add(&m, [self.glow[i] * c / (q + c) * (-ext * h.t).exp(), 0., 0., 0.]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let [x, y] = g.disk();
                         let a = n.perp();
                         d = (a * x + n.cross(a) * y + n * (1.0 - x * x - y * y).max(0.0).sqrt()).unit();
+                        last = (!self.emitters.is_empty()).then(|| (at, d.dot(n) / PI));
                         rf = d.perp();
                     }
                     Material::Polarizer(ax) => {
+                        last = None;
+                        bent |= !ob.stacked;
                         let dl = -d;
                         let x = (*ax - dl * ax.dot(dl)).unit();
                         m = m.mul(&Mueller::frame(dl, x, rf)).mul(&Mueller::diag(1.0.into(), 0.0.into()));
                         rf = x;
                     }
                     Material::Screen(s) => {
+                        last = None;
                         if s.clearance([o.x, o.y]) < 0.0 {
                             break;
                         }
@@ -112,6 +186,8 @@ impl Walk<'_> {
                         }
                     }
                     Material::Interface(_) => {
+                        last = None;
+                        bent |= !ob.stacked;
                         let from_pos = d.dot(h.n) < 0.0;
                         let n = if from_pos { h.n } else { -h.n };
                         let (m1, m2) = if from_pos { (ob.pos, ob.neg) } else { (ob.neg, ob.pos) };
@@ -141,14 +217,31 @@ impl Walk<'_> {
             }
             if let Some((ph, p)) = site {
                 o = p;
+                last = None;
+                (clear, met, bent) = (clear && (met || !bent), true, false);
                 // Point light -> thin particle layer is the wave integrator's.
-                for l in 0..if layer { 0 } else { sc.lights.len() } {
+                for l in 0..if layer || self.split { 0 } else { sc.lights.len() } {
                     if let Some((dl, e)) = self.light(l, o, med, g) {
                         let (q, _) = Self::scatter(ph, d, rf, dl);
                         add(&m.mul(&q), [e, 0., 0., 0.]);
                     }
                 }
+                let aimed = !layer && !self.emitters.is_empty();
+                if aimed {
+                    if let Some((dl, i, q)) = self.aim(o, g) {
+                        if let Some((k, h)) = nearest(sc, o, dl, false) {
+                            if k == i {
+                                let ext = sp.absorb[med] + sp.phase[med].as_ref().map_or(0.0, |p| p.0);
+                                let (f, _) = Self::scatter(ph, d, rf, dl);
+                                add(&m.mul(&f), [self.glow[i] / (q + ph.pdf(d.dot(dl))) * (-ext * h.t).exp(), 0., 0., 0.]);
+                            }
+                        }
+                    }
+                }
                 let mu = ph.sample(g.f());
+                if aimed {
+                    last = Some((o, ph.pdf(mu)));
+                }
                 let a = 2.0 * PI * g.f();
                 let (x, st) = (d.perp(), (1.0 - mu * mu).max(0.0).sqrt());
                 let d2 = (d * mu + x * (st * a.cos()) + d.cross(x) * (st * a.sin())).unit();
@@ -170,12 +263,23 @@ impl Walk<'_> {
 }
 
 pub fn render(sc: &Scene, spp: usize, seed: u64) -> Image {
+    render_part(sc, spp, seed, false)
+}
+/// `split`: leave out the paths that `light::render` covers.
+pub fn render_part(sc: &Scene, spp: usize, seed: u64, split: bool) -> Image {
     const NL: usize = 175;
     let dl = (LMAX - LMIN) / NL as f64;
     let sps: Vec<Spectral> = (0..NL).map(|i| sc.at(LMIN + (i as f64 + 0.5) * dl)).collect();
     let pl: Vec<f64> = sc.lights.iter().map(|l| l.candela * l.spectrum.per_lumen()).collect();
     let li: Vec<Vec<f64>> =
         sps.iter().map(|s| sc.lights.iter().zip(&pl).map(|(l, p)| p * l.spectrum.at(s.nm)).collect()).collect();
+    // cd/m^2 -> W/sr/mm^2/nm.
+    let per: Vec<f64> = sc.objects.iter().map(|o| if let Material::Emitter(s, lum) = &o.material { lum * 1e-6 * s.per_lumen() } else { 0.0 }).collect();
+    let glow: Vec<Vec<f64>> = sps
+        .iter()
+        .map(|s| sc.objects.iter().zip(&per).map(|(o, p)| if let Material::Emitter(e, _) = &o.material { p * e.at(s.nm) } else { 0.0 }).collect())
+        .collect();
+    let emitters: Vec<usize> = (0..sc.objects.len()).filter(|&i| per[i] > 0.0).collect();
     let s = &sc.sensor;
     let mut im = Image::new(s.nx, s.ny);
     let dz = sc.aim.back_z - s.z;
@@ -219,7 +323,7 @@ pub fn render(sc: &Scene, spp: usize, seed: u64) -> Image {
                 let r2 = w.dot(w);
                 let d = w * (1.0 / r2.sqrt());
                 let rf = detector_axis(-d);
-                let mut st = Walk { sc, sp, li: &li[l] }.radiance(o, d, sc.sensor_medium, rf, &mut g);
+                let mut st = Walk { sc, sp, li: &li[l], glow: &glow[l], emitters: &emitters, split }.radiance(o, d, sc.sensor_medium, rf, &mut g);
                 let cos2 = dz * dz / r2;
                 let k = LUX / pdf * cos2 / r2 * (LMAX - LMIN) / spp as f64;
                 st.iter_mut().for_each(|v| *v *= k);

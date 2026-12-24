@@ -4,3 +4,4 @@
 pub mod carrier;
 pub mod families;
 pub mod path;
+pub mod light;

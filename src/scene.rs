@@ -18,6 +18,10 @@ pub enum Shape {
     Sphere { c: V3, r: f64 },
     /// o + a u + b v with a,b in [0,1]; `tri` keeps a+b<=1.
     Patch { o: V3, u: V3, v: V3, tri: bool },
+    /// Side of a cylinder: from `c` along the unit vector `a` for a length h.
+    Tube { c: V3, a: V3, r: f64, h: f64 },
+    /// Flat ring (r0 = 0: disc) about `c`.
+    Disc { c: V3, n: V3, r0: f64, r1: f64 },
     Fibers(FiberSet),
 }
 
@@ -48,7 +52,7 @@ pub struct Hit {
     pub n: V3,
 }
 
-fn hit_ball(c: V3, r: f64, o: V3, d: V3) -> bool {
+pub fn hit_ball(c: V3, r: f64, o: V3, d: V3) -> bool {
     let q = o - c;
     let b = q.dot(d);
     let h = q.dot(q) - r * r;
@@ -126,6 +130,31 @@ impl Shape {
                 let ok = a >= 0. && b >= 0. && if *tri { a + b <= 1. } else { a <= 1. && b <= 1. };
                 ok.then(|| Hit { t, p, n: n.unit() })
             }
+            Shape::Tube { c, a, r, h } => {
+                let q = o - *c;
+                let (qa, da) = (q.dot(*a), d.dot(*a));
+                let (q, w) = (q - *a * qa, d - *a * da);
+                let (k, b) = (w.dot(w), q.dot(w));
+                let e = b * b - k * (q.dot(q) - r * r);
+                if e < 0.0 || k < 1e-18 {
+                    return None;
+                }
+                let e = e.sqrt();
+                [(-b - e) / k, (-b + e) / k].into_iter().find(|&t| t > tmin && (0.0..=*h).contains(&(qa + t * da))).map(|t| Hit {
+                    t,
+                    p: o + d * t,
+                    n: (q + w * t).unit(),
+                })
+            }
+            Shape::Disc { c, n, r0, r1 } => {
+                let t = (*c - o).dot(*n) / d.dot(*n);
+                if !(t > tmin) || !t.is_finite() {
+                    return None;
+                }
+                let p = o + d * t;
+                let r2 = (p - *c).dot(p - *c);
+                (r2 >= r0 * r0 && r2 < r1 * r1).then_some(Hit { t, p, n: *n })
+            }
             Shape::Fibers(f) => {
                 if !hit_ball(f.all.0, f.all.1, o, d) {
                     return None;
@@ -150,6 +179,21 @@ impl Shape {
                 }
                 best.is_finite().then(|| Hit { t: best, p: o + d * best, n })
             }
+        }
+    }
+    /// Enclosing ball.
+    pub fn bound(&self) -> (V3, f64) {
+        match self {
+            Shape::Conic { z, r, k, ap } => {
+                let s = if *r == 0.0 { 0.0 } else { ap * ap / (r * (1.0 + (1.0 - (1.0 + k) * ap * ap / (r * r)).max(0.0).sqrt())) };
+                (v3(0., 0., z + 0.5 * s), ap.hypot(0.5 * s))
+            }
+            Shape::Annulus { z, r1, .. } => (v3(0., 0., *z), *r1),
+            Shape::Sphere { c, r } => (*c, *r),
+            Shape::Patch { o, u, v, .. } => (*o + (*u + *v) * 0.5, 0.5 * (*u + *v).len().max((*u - *v).len())),
+            Shape::Tube { c, a, r, h } => (*c + *a * (0.5 * h), r.hypot(0.5 * h)),
+            Shape::Disc { c, r1, .. } => (*c, *r1),
+            Shape::Fibers(f) => f.all,
         }
     }
     fn conic_roots(&self, o: V3, d: V3) -> [Option<Hit>; 2] {
@@ -327,6 +371,8 @@ pub struct Object {
     /// Slices of a body already present in ray space; invisible to the path
     /// integrator, seen only by the wave integrator.
     pub wave_only: bool,
+    /// Part of a lens stack (as opposed to a body in the scene).
+    pub stacked: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -338,6 +384,10 @@ pub struct Light {
     /// Radius of the source in mm; its points are mutually incoherent.
     #[serde(default)]
     pub radius: f64,
+    /// A boxed-in lamp: every ray that leaves the box passes this ball
+    /// (centre, radius).  Guides sampling only.
+    #[serde(default)]
+    pub through: Option<([f64; 3], f64)>,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Sensor {
@@ -360,7 +410,15 @@ pub struct Aim {
     pub back_radius: f64,
 }
 
+/// Consecutive objects with a common enclosing ball, to skip them together.
+pub struct Group {
+    pub range: std::ops::Range<usize>,
+    pub ball: (V3, f64),
+}
 pub struct Scene {
+    pub groups: Vec<Group>,
+    /// Enclosing balls of the specular bodies outside lens stacks.
+    pub optics: Vec<(V3, f64)>,
     pub media: Vec<Medium>,
     pub names: Vec<String>,
     pub objects: Vec<Object>,
@@ -390,7 +448,11 @@ enum Element {
     Stack(Stack),
     Sphere { c: [f64; 3], r: f64, inside: String, outside: String, material: Mat },
     Quad { o: [f64; 3], u: [f64; 3], v: [f64; 3], material: Mat },
-    Box { min: [f64; 3], max: [f64; 3], material: Mat },
+    Box { min: [f64; 3], max: [f64; 3], #[serde(default)] inside: Option<String>, material: Mat },
+    /// Side of a cylinder from c to c + axis.
+    Tube { c: [f64; 3], axis: [f64; 3], r: f64, inside: String, outside: String, material: Mat },
+    /// Flat ring with normal n, which points to the medium `above`.
+    Disc { c: [f64; 3], n: [f64; 3], #[serde(default)] r0: f64, r1: f64, above: String, below: String, material: Mat },
     /// Triangular prism: triangle (a,b,c) extruded by e.
     Prism { a: [f64; 3], b: [f64; 3], c: [f64; 3], e: [f64; 3], inside: String, outside: String },
     Eyelashes(Lashes),
@@ -528,9 +590,12 @@ impl Scene {
         let ambient = id(&f.ambient)?;
         let mut objects = vec![];
         let v = |a: [f64; 3]| v3(a[0], a[1], a[2]);
+        let (mut groups, mut optics) = (vec![], vec![]);
         for e in f.elements {
+            let first = objects.len();
+            let is_stack = matches!(e, Element::Stack(_));
             let mut add = |name: String, shape, neg, pos, material| {
-                objects.push(Object { name, shape, neg, pos, material, wave_only: false })
+                objects.push(Object { name, shape, neg, pos, material, wave_only: false, stacked: false })
             };
             match e {
                 Element::Stack(st) => {
@@ -576,13 +641,21 @@ impl Scene {
                 Element::Quad { o, u, v: w, material } => {
                     add("quad".into(), Shape::Patch { o: v(o), u: v(u), v: v(w), tri: false }, ambient, ambient, mat(material)?)
                 }
-                Element::Box { min, max, material } => {
+                Element::Tube { c, axis, r, inside, outside, material } => {
+                    let h = v(axis).len();
+                    add("tube".into(), Shape::Tube { c: v(c), a: v(axis).unit(), r, h }, id(&inside)?, id(&outside)?, mat(material)?)
+                }
+                Element::Disc { c, n, r0, r1, above, below, material } => {
+                    add("disc".into(), Shape::Disc { c: v(c), n: v(n).unit(), r0, r1 }, id(&below)?, id(&above)?, mat(material)?)
+                }
+                Element::Box { min, max, inside, material } => {
+                    let inside = inside.map_or(Ok(ambient), |s| id(&s))?;
                     let (a, b) = (v(min), v(max));
                     let d = b - a;
                     let (x, y, z) = (v3(d.x, 0., 0.), v3(0., d.y, 0.), v3(0., 0., d.z));
                     let m = mat(material)?;
                     for (o, p, q) in [(a, y, x), (a, x, z), (a, z, y), (b, -x, -y), (b, -z, -x), (b, -y, -z)] {
-                        add("box".into(), Shape::Patch { o, u: p, v: q, tri: false }, ambient, ambient, m.clone())
+                        add("box".into(), Shape::Patch { o, u: p, v: q, tri: false }, inside, ambient, m.clone())
                     }
                 }
                 Element::Prism { a, b, c, e, inside, outside } => {
@@ -609,9 +682,22 @@ impl Scene {
                     add_fibers(&mut objects, fib, m, ambient, slices, "hair");
                 }
             }
+            objects[first..].iter_mut().for_each(|o| o.stacked = is_stack);
+            let new = &objects[first..];
+            let balls: Vec<_> = new.iter().map(|o| o.shape.bound()).collect();
+            if balls.is_empty() {
+                continue;
+            }
+            let c = balls.iter().fold(V3::default(), |a, b| a + b.0) * (1.0 / balls.len() as f64);
+            let r = balls.iter().map(|b| (b.0 - c).len() + b.1).fold(0.0, f64::max);
+            let ball = (c, r * (1.0 + 1e-6));
+            if !is_stack && new.iter().any(|o| matches!(o.material, Material::Interface(_) | Material::Polarizer(_)) && !matches!(o.shape, Shape::Fibers(_))) {
+                optics.push(ball);
+            }
+            groups.push(Group { range: first..objects.len(), ball });
         }
         let sensor_medium = id(&f.sensor.medium)?;
-        Ok(Scene { media, names, objects, lights: f.lights, sensor: f.sensor, sensor_medium, ambient, aim: f.aim })
+        Ok(Scene { media, names, objects, lights: f.lights, sensor: f.sensor, sensor_medium, ambient, aim: f.aim, groups, optics })
     }
 
     /// Everything that depends on wavelength only, evaluated once.
@@ -676,7 +762,7 @@ fn add_fibers(objects: &mut Vec<Object>, fib: Vec<Vec<(V3, f64)>>, m: usize, amb
         let mid = 0.5 * (s[0].0.z + s[1].0.z);
         bins[(((mid - z0) / dz) as usize).min(slices - 1)].push((s[0].0, s[1].0, 0.5 * (s[0].1 + s[1].1)));
     }
-    let mk = |name: String, shape, material, wave_only| Object { name, shape, neg: m, pos: ambient, material, wave_only };
+    let mk = |name: String, shape, material, wave_only| Object { name, shape, neg: m, pos: ambient, material, wave_only, stacked: false };
     objects.push(mk(name.into(), Shape::Fibers(FiberSet::new(fib)), Material::Interface(vec![]), false));
     for (i, segs) in bins.into_iter().enumerate() {
         let shape = Shape::Conic { z: z0 + (i as f64 + 0.5) * dz, r: 0.0, k: 0.0, ap: 1e9 };

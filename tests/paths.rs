@@ -1,7 +1,7 @@
 //! The Stokes path tracer against closed-form radiometry.
 use wavepath::film::*;
 use wavepath::scene::*;
-use wavepath::transport::path;
+use wavepath::transport::{light, path};
 
 const MEDIA: &str = r#""media":{"air":{"n":{"constant":1.0}},"glass":{"n":{"constant":1.5}},"mgf2":{"n":{"constant":1.38}},
  "gas":{"n":{"constant":1.0},"particles":{"radius_nm":20,"index":{"constant":1.5},"per_mm3":4e10}}}"#;
@@ -74,4 +74,91 @@ fn rayleigh_sky_is_blue_and_polarised_at_right_angles() {
     im.px.iter().for_each(|p| (0..CH).for_each(|c| m[c] += p[c]));
     assert!(m[3] / m[1] < -0.97, "polarisation {}", m[3] / m[1]);
     assert!(m[2] > 1.5 * m[1], "not blue: {:?}", m);
+}
+
+fn image(ambient: &str, elements: &str, lights: &str, sensor: &str, aim: &str) -> Scene {
+    Scene::parse(&format!(
+        r#"{{{MEDIA},"ambient":"{ambient}","elements":[{elements}],"lights":[{lights}],"sensor":{sensor},"aim":{aim}}}"#
+    ))
+    .unwrap()
+}
+fn total(im: &Image) -> [f64; CH] {
+    let mut m = [0.0; CH];
+    im.px.iter().for_each(|p| (0..CH).for_each(|c| m[c] += p[c] / im.px.len() as f64));
+    m
+}
+const EYE: &str = r#"{"z":100,"width":4,"height":4,"nx":4,"ny":4,"medium":"air"}"#;
+
+#[test]
+fn wall_lit_by_a_sphere_lamp() {
+    // Irradiance from a sphere of luminance L: pi L (R/D)^2 cos; the wall
+    // sends back rho E / pi in all directions.
+    let wall = r#"{"quad":{"o":[-900,-900,-10],"u":[1800,0,0],"v":[0,1800,0],"material":{"lambert":{"constant":0.5}}}}"#;
+    let lamp = r#"{"sphere":{"c":[300,0,390],"r":30,"inside":"air","outside":"air","material":{"emitter":[{"constant":1},1000]}}}"#;
+    let sc = image("air", &format!("{wall},{lamp}"), "", EYE, r#"{"front_z":0,"front_radius":1,"back_z":50,"back_radius":1}"#);
+    let got = total(&path::render(&sc, 4000, 3))[1];
+    let (d2, pi) = (300f64.powi(2) + 400f64.powi(2), std::f64::consts::PI);
+    let e = pi * 1000.0 * 900.0 / d2 * (400.0 / d2.sqrt());
+    rel(got, 0.5 * e / pi * pi * (1.0 / 2501.0), 1e-2);
+}
+
+#[test]
+fn point_light_through_glass_agrees_with_a_small_lamp() {
+    // A ball lens throws a caustic on a wall. Forward: a point light.
+    // Backward: a ball lamp of the same intensity, met by chance.
+    // Ball and lamp are outside the field of view: only their light is seen.
+    let wall = r#"{"quad":{"o":[-90,-90,-60],"u":[180,0,0],"v":[0,180,0],"material":{"lambert":{"constant":0.5}}}}"#;
+    let ball = r#"{"sphere":{"c":[-52,0,-15],"r":12,"inside":"glass","outside":"air","material":{"interface":[]}}}"#;
+    let see = r#"{"z":100,"width":40,"height":40,"nx":8,"ny":8,"medium":"air"}"#;
+    let aim = r#"{"front_z":40,"front_radius":4,"back_z":40,"back_radius":4}"#;
+    let pt = image("air", &format!("{wall},{ball}"), r#"{"position":[-75,0,25],"candela":100,"spectrum":{"constant":1},"radius":0}"#, see, aim);
+    // Same lamp, as an emitting ball of radius 5: I = pi R^2 L.
+    let l = 100.0 / (std::f64::consts::PI * 25.0) * 1e6;
+    let lamp = format!(r#"{{"sphere":{{"c":[-75,0,25],"r":5,"inside":"air","outside":"air","material":{{"emitter":[{{"constant":1}},{l}]}}}}}}"#);
+    let em = image("air", &format!("{wall},{ball},{lamp}"), "", see, aim);
+    let mut a = light::render(&pt, 6_000_000, 1);
+    let caustic = total(&a)[1];
+    a.merge(&path::render_part(&pt, 4000, 2, true), 1.0);
+    let b = total(&path::render(&em, 100_000, 3))[1];
+    let a = total(&a)[1];
+    println!("caustic share {:.3}, forward {a:.4e}, by chance {b:.4e}", caustic / a);
+    rel(a, b, 2e-2);
+    // The big lamp again, now split between the two tracers.
+    let mut c = light::render(&em, 3_000_000, 4);
+    c.merge(&path::render_part(&em, 4000, 5, true), 1.0);
+    println!("emitter split {:.4e}", total(&c)[1]);
+    rel(total(&c)[1], b, 2e-2);
+}
+
+#[test]
+fn smoke_lit_by_a_point_light_forwards_and_backwards() {
+    let box_ = r#"{"sphere":{"c":[0,0,0],"r":400,"inside":"thin","outside":"thin","material":{"lambert":{"constant":0.3}}}}"#;
+    let s = |m: &str| {
+        format!(
+            r#"{{{},"ambient":"thin","elements":[{box_}],"lights":[{{"position":[150,20,-20],"candela":100,"spectrum":{{"constant":1}}}}],
+            "sensor":{{"z":100,"width":40,"height":40,"nx":4,"ny":4,"medium":"thin"}},
+            "aim":{{"front_z":50,"front_radius":4,"back_z":50,"back_radius":4}}}}"#,
+            MEDIA.replace(r#""gas""#, m).replace("4e10", "4e6")
+        )
+    };
+    let sc = Scene::parse(&s(r#""thin""#)).unwrap();
+    let whole = total(&path::render(&sc, 40_000, 1));
+    let mut sum = light::render(&sc, 3_000_000, 2);
+    let fwd = total(&sum)[1];
+    sum.merge(&path::render_part(&sc, 40_000, 3, true), 1.0);
+    let sum = total(&sum);
+    println!("light share {:.3}  {:?}  {:?}", fwd / sum[1], whole, sum);
+    rel(sum[1], whole[1], 2e-2);
+    for i in 3..6 {
+        assert!((sum[i] - whole[i]).abs() < 1e-2 * whole[1], "S{}: {} vs {}", i - 2, sum[i], whole[i]);
+    }
+    // The point light swapped for a ball lamp of equal intensity.
+    let l = 100.0 / (std::f64::consts::PI * 25.0) * 1e6;
+    let lamp = format!(r#"{box_},{{"sphere":{{"c":[150,20,-20],"r":5,"inside":"thin","outside":"thin","material":{{"emitter":[{{"constant":1}},{l}]}}}}}}"#);
+    let j = s(r#""thin""#).replace(box_, &lamp);
+    let a = j.find(r#""lights""#).unwrap();
+    let b = a + j[a..].find("}}],").unwrap() + 4;
+    let ball = total(&path::render(&Scene::parse(&(j[..a].to_string() + &j[b..])).unwrap(), 40_000, 5));
+    println!("ball lamp {ball:?}");
+    rel(ball[1], whole[1], 2e-2);
 }

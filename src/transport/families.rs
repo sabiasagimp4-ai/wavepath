@@ -46,7 +46,8 @@ pub fn launch(sc: &Scene, src: V3, u: P2) -> Carrier {
 
 pub fn nearest(sc: &Scene, o: V3, d: V3, wave: bool) -> Option<(usize, Hit)> {
     let mut best: Option<(usize, Hit)> = None;
-    for (i, ob) in sc.objects.iter().enumerate() {
+    for i in sc.groups.iter().filter(|k| k.range.len() < 2 || hit_ball(k.ball.0, k.ball.1, o, d)).flat_map(|k| k.range.clone()) {
+        let ob = &sc.objects[i];
         if ob.wave_only != wave && (ob.wave_only || matches!(ob.shape, Shape::Fibers(_))) {
             continue;
         }
