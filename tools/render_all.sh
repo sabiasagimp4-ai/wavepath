@@ -19,7 +19,8 @@ for s in eye_open eye_squint eye_1_pupil_only eye_2_lens eye_3_no_lashes; do
 done
 $W light scenes/glass_table.json out/glass_table.light.wp --paths 120000000
 $W path scenes/glass_table.json out/glass_table.path.wp --spp "$SPP" --with-light
-$W light scenes/glass_prism.json out/glass_prism.light.wp --paths 80000000 --samples 60000
+# Flat faces make no caustic: waves give the same picture (3.5% apart), much slower.
+$W light scenes/glass_prism.json out/glass_prism.light.wp --paths 80000000 --geometric
 $W path scenes/glass_prism.json out/glass_prism.path.wp --spp 200 --with-light
 $W light scenes/drop_rainbow.json out/drop_rainbow.light.wp --paths 100000 --waves 350
 $W light scenes/drop_rainbow_sun.json out/drop_rainbow_sun.light.wp --paths 100000 --waves 700 --samples 15000
