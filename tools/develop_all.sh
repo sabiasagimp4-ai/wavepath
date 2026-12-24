@@ -9,6 +9,8 @@ for s in lens_uncoated lens_coated; do
     $W develop images/$s.png out/$s.wave.wp out/$s.path.wp --exposure 1.5 --camera
     $W develop images/${s}_log.png out/$s.wave.wp --log 6 --exposure 0.3 --camera
 done
+$W develop images/glass_table.png out/glass_table.light.wp out/glass_table.path.wp --exposure 0.08 --camera
+$W develop images/glass_prism.png out/glass_prism.light.wp out/glass_prism.path.wp --exposure 3 --camera
 $W develop images/lens_polarisation.png out/lens_uncoated.path.wp --dolp --camera
 for s in eye_open eye_squint eye_1_pupil_only eye_2_lens eye_3_no_lashes; do
     $W develop images/$s.png out/$s.wave.wp --exposure 0.04

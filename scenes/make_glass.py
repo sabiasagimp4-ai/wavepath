@@ -54,9 +54,9 @@ def prism_beam():
         {"disc": {"c": hole, "n": [d[0], d[1], 0], "r0": 1.0, "r1": 12.0, "above": "air", "below": "air", "material": "absorber"}},
         # a grey card that catches the spectrum
         {"quad": {"o": [95, -125, -690], "u": [170, 0, 0], "v": [0, 0, 180], "material": grey(0.2)}},
-        {"quad": {"o": [-900, -600, -900], "u": [1800, 0, 0], "v": [0, 1200, 0], "material": grey(0.12)}},
-        # a dim window above the camera, so that the prism itself can be seen
-        {"quad": {"o": [-250, 420, -500], "u": [500, 0, 0], "v": [0, 0, 300], "material": {"emitter": [{"blackbody": 5500.0}, 0.3]}}},
+        {"quad": {"o": [-900, -600, -900], "u": [1800, 0, 0], "v": [0, 1200, 0], "material": grey(0.3)}},
+        # a window beside the camera, mirrored by the front face of the prism
+        {"quad": {"o": [-240, 42, 20], "u": [190, 0, 0], "v": [0, 130, 0], "material": {"emitter": [{"blackbody": 5500.0}, 10.0]}}},
         {"sphere": {"c": [0, 0, -300], "r": 2500, "inside": "air", "outside": "air", "material": "absorber"}},
     ]
     s["lights"] = [{"position": lamp, "candela": 2e5, "spectrum": {"blackbody": 5500.0}, "radius": 0.0, "through": [hole, 1.05]}]
