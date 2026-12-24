@@ -70,6 +70,19 @@ impl Image {
                 _ => [p[0], p[1], p[2]],
             };
             let mut c = xyz_to_rgb(xyz.map(|v| v * exposure));
+            // Colours the display cannot show (spectral ones are outside sRGB,
+            // bright ones above its white) lose saturation at constant
+            // luminance until they fit.
+            let y = (xyz[1] * exposure).max(0.0);
+            let fit = |c: [f64; 3], t: f64| c.map(|v| y + (v - y) * t.clamp(0.0, 1.0));
+            let lo = c[0].min(c[1]).min(c[2]);
+            if lo < 0.0 {
+                c = fit(c, y / (y - lo));
+            }
+            let hi = c[0].max(c[1]).max(c[2]);
+            if log.is_none() && hi > 1.0 {
+                c = fit(c, (1.0 - y) / (hi - y));
+            }
             if let Some(dec) = log {
                 let m = c.iter().fold(1e-300f64, |a, &b| a.max(b));
                 let v = (1.0 + m.log10() / dec).clamp(0.0, 1.0);

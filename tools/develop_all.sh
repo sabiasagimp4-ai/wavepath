@@ -11,5 +11,8 @@ for s in lens_uncoated lens_coated; do
 done
 $W develop images/lens_polarisation.png out/lens_uncoated.path.wp --dolp --camera
 for s in eye_open eye_squint eye_1_pupil_only eye_2_lens eye_3_no_lashes; do
-    $W develop images/$s.png out/$s.wave.wp --log 9 --exposure 1e-3
+    $W develop images/$s.png out/$s.wave.wp --exposure 0.04
+done
+for s in eye_open eye_squint; do
+    $W develop images/${s}_log.png out/$s.wave.wp --log 5 --exposure 0.003
 done
